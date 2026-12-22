@@ -1,0 +1,132 @@
+/// What to say when the command line makes no sense.
+namespace zoxide_cli
+
+priv const USAGE_ERROR: u8 = 2
+
+/// Puts an error together. `tips` and `usage` may be empty.
+priv fn problem(message: str, tips: Vec<str>, usage: str) -> Stop {
+    let text = "${error_label()} $message"
+    if !tips.is_empty() { text.push("\n") }
+    for tip in tips { text.push("\n  ${valid("tip:")} $tip") }
+    if !usage.is_empty() { text.push("\n\n$usage") }
+    text.push("\n\nFor more information, try '${bold("--help")}'.\n")
+    Stop { code: USAGE_ERROR, text }
+}
+
+/// A list of words under an error, or nothing when there are none.
+priv fn word_list(title: str, words: Vec<str>) -> str {
+    if words.is_empty() { return "" }
+    "\n  [$title: ${std.text.join([valid(word) for word in words], ", ")}]"
+}
+
+priv fn value_missing(arg: Arg) -> Stop {
+    problem("a value is required for '${invalid(label(arg))}' but none was supplied${word_list("possible values", arg.choices)}", [], "")
+}
+
+priv fn value_unwanted(cmd: Command, arg: Arg, value: str, used: Vec<str>) -> Stop {
+    problem("unexpected value '${invalid(value)}' for '${bold(label(arg))}' found; no more were expected", [], usage(cmd, used))
+}
+
+priv fn bad_value(arg: Arg, value: str, reason: str) -> Stop {
+    problem("invalid value '${invalid(value)}' for '${bold(label(arg))}': $reason", [], "")
+}
+
+priv fn not_a_choice(arg: Arg, value: str) -> Stop {
+    let found = similar(value, arg.choices)
+    let tips: Vec<str> = []
+    if !found.is_empty() { tips.push("a similar value exists: '${valid(found[found.len() - 1])}'") }
+    problem("invalid value '${invalid(value)}' for '${bold(label(arg))}'${word_list("possible values", arg.choices)}", tips, "")
+}
+
+priv fn not_utf8(cmd: Command) -> Stop {
+    problem("invalid UTF-8 was detected in one or more arguments", [], usage(cmd, []))
+}
+
+priv fn used_twice(cmd: Command, arg: Arg) -> Stop {
+    problem("the argument '${invalid(label(arg))}' cannot be used multiple times", [], usage(cmd, []))
+}
+
+priv fn conflict(cmd: Command, arg: Arg, other: Arg, used: Vec<str>) -> Stop {
+    problem("the argument '${invalid(label(arg))}' cannot be used with '${invalid(label(other))}'", [], usage(cmd, used))
+}
+
+priv fn argument_missing(cmd: Command, arg: Arg, move used: Vec<str>) -> Stop {
+    used.push(arg.name.clone())
+    problem("the following required arguments were not provided:\n  ${valid(label(arg))}", [], usage(cmd, used))
+}
+
+priv fn subcommand_missing(cmd: Command) -> Stop {
+    let names = [name_of(sub) for sub in cmd.subcommands]
+    problem(
+        "'${invalid(cmd.path)}' requires a subcommand but one was not provided${word_list("subcommands", names)}",
+        [],
+        usage(cmd, []),
+    )
+}
+
+/// `offer_dashes` tells how to pass the argument as a plain value.
+priv fn unknown_argument(cmd: Command, typed: str, offer_dashes: bool) -> Stop {
+    let tips: Vec<str> = []
+    if offer_dashes { tips.push(dashes_tip(typed)) }
+    problem(unexpected(typed), tips, usage(cmd, []))
+}
+
+priv fn unexpected(typed: str) -> str { "unexpected argument '${invalid(typed)}' found" }
+
+priv fn dashes_tip(typed: str) -> str { "to pass '${invalid(typed)}' as a value, use '${valid("-- $typed")}'" }
+
+/// An option no one knows. The usage shows the option that was probably meant.
+priv fn unknown_long(cmd: Command, mut m: Matches, name: str, args: Vec<std.bytes.Bytes>, at: u64) -> Stop {
+    let tips: Vec<str> = []
+    if closest_option(cmd, name) is .Some(found) {
+        tips.push("a similar argument exists: '${valid("--$found")}'")
+        for arg in cmd.args {
+            if arg.name == found || (!arg.alias.is_empty() && arg.alias == found) { mark_used(mut m, arg) }
+        }
+    } else if option_of_subcommand(cmd, name, args, at) is .Some(found) {
+        tips.push("'${valid(found)}' exists")
+    } else if has_positional(cmd) {
+        tips.push(dashes_tip("--$name"))
+    }
+    problem(unexpected("--$name"), tips, usage(cmd, [n.clone() for n in m.used if n != ALL_ARGS]))
+}
+
+priv fn closest_option(cmd: Command, typed: str) -> Option<str> {
+    let names: Vec<str> = []
+    for arg in cmd.args {
+        if arg.positional { continue }
+        names.push(arg.name.clone())
+        if !arg.alias.is_empty() { names.push(arg.alias.clone()) }
+    }
+    let found = similar(typed, names)
+    found.try_pop()
+}
+
+/// An option like `typed` of the first subcommand in `args[at..]` that has one.
+priv fn option_of_subcommand(cmd: Command, typed: str, args: Vec<std.bytes.Bytes>, at: u64) -> Option<str> {
+    for i in at..args.len() {
+        if find_subcommand(cmd, args[i].view_of()) is .Some(which) {
+            let sub: view Command = cmd.subcommands[which]
+            if closest_option(sub, typed) is .Some(found) { return .Some("${name_of(sub)} --$found") }
+        }
+    }
+    .None
+}
+
+/// A word where the command takes none, or no more. `only_values` says that a `--` came before.
+priv fn not_expected(cmd: Command, typed: [u8], only_values: bool) -> Stop {
+    let text = std.text.from_utf8_lossy(typed)
+    if only_values && find_subcommand(cmd, typed) is .Some(_) {
+        let tip = "subcommand '${valid(text)}' exists; to use it, remove the '${invalid("--")}' before it"
+        return problem(unexpected(text), [tip], usage(cmd, []))
+    }
+    if cmd.subcommands.is_empty() { return unknown_argument(cmd, text, false) }
+
+    let found = similar(text, [name_of(sub) for sub in cmd.subcommands])
+    let tips: Vec<str> = []
+    if !found.is_empty() {
+        let subject = if found.len() == 1 { "a similar subcommand exists" } else { "some similar subcommands exist" }
+        tips.push("$subject: ${std.text.join(["'${valid(name)}'" for name in found], ", ")}")
+    }
+    problem("unrecognized subcommand '${invalid(text)}'", tips, usage(cmd, []))
+}

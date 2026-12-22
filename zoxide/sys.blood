@@ -1,0 +1,108 @@
+/// The C calls that std has no byte-exact wrapper for.
+namespace zoxide
+
+/// `struct passwd`, as words.
+@derive(Copy)
+@repr(C)
+priv struct Passwd {
+    words: [u64; 10]
+}
+
+pub shareable extern service PathSys {
+    @target(os: "macos")
+    fn realpath(path: std.ffi.CStr, mut out: [u8]) -> u64 = "realpath$$DARWIN_EXTSN";
+    @target(os: "linux")
+    fn realpath_linux(path: std.ffi.CStr, mut out: [u8]) -> u64 = "realpath";
+    fn getcwd(mut out: [u8]) -> u64 = "getcwd";
+    fn lstat(path: std.ffi.CStr, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn getuid() -> u32 = "getuid";
+    fn getpwuid_r(uid: u32, mut entry: Passwd, mut buffer: [u8], mut found: u64) -> i32 = "getpwuid_r";
+    fn snprintf(mut out: [u8], format: std.ffi.CStr, ...text: u64) -> i32 = "snprintf";
+    fn exp(x: f64) -> f64 = "exp";
+    @target(os: "macos")
+    fn strerror_r(code: i32, mut out: [u8]) -> i32 = "strerror_r";
+    /// The one that fills `out`; plain `strerror_r` may not on Linux.
+    @target(os: "linux")
+    fn strerror_r_linux(code: i32, mut out: [u8]) -> i32 = "__xpg_strerror_r";
+    /// Answers -1 for -1 and leaves `errno` alone, so it reports the `errno` of the call before it.
+    fn toupper(c: i32) -> i32 fails { std.os.Errno } = "toupper";
+}
+
+/// Longer than `PATH_MAX` on macOS and equal to it on Linux.
+priv const PATH_CAP: u64 = 4096
+
+priv fn last_errno() -> std.os.Errno needs { PathSys } {
+    try {
+        let _ = PathSys.toupper(-1)?
+        std.os.Errno { code: std.os.EINVAL }
+    } catch {
+        e => e,
+    }
+}
+
+/// The operating system's text for `code`.
+priv fn strerror(code: i32) -> str needs { PathSys } {
+    let out: [u8; 256] = [0u8; 256]
+    let _ = if std.os.target() is .MacOs { PathSys.strerror_r(code, mut out[0..256]) } else { PathSys.strerror_r_linux(code, mut out[0..256]) }
+    until_nul(out[0..256]).to_str_lossy()
+}
+
+priv fn until_nul(bytes: [u8]) -> std.path.OsPath {
+    std.path.OsPath.from_bytes(bytes[0..std.bytes.find_byte(bytes, 0, bytes.len(), 0)])
+}
+
+/// `path` with every symlink followed, which it must exist for.
+priv fn real_path(path: [u8]) -> std.path.OsPath needs { PathSys } fails { std.os.Errno } {
+    let out: [u8; 4096] = [0u8; 4096]
+    let found: u64 = provide { std.mem.Arena } {
+        let name = try { std.ffi.CStr.from_bytes(path)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        if std.os.target() is .MacOs { PathSys.realpath(name, mut out[0..PATH_CAP]) } else { PathSys.realpath_linux(name, mut out[0..PATH_CAP]) }
+    }
+    if found == 0 { fail last_errno() }
+    until_nul(out[0..PATH_CAP])
+}
+
+priv fn working_dir() -> std.path.OsPath needs { PathSys } fails { std.os.Errno } {
+    let out: [u8; 4096] = [0u8; 4096]
+    let found: u64 = PathSys.getcwd(mut out[0..PATH_CAP])
+    if found == 0 { fail last_errno() }
+    until_nul(out[0..PATH_CAP])
+}
+
+/// The home directory in the user database.
+priv fn passwd_home() -> Option<std.path.OsPath> needs { PathSys } {
+    let entry = Passwd { words: [0u64; 10] }
+    let buffer: [u8; 4096] = [0u8; 4096]
+    let out: [u8; 4096] = [0u8; 4096]
+    let found: u64 = 0
+    if PathSys.getpwuid_r(PathSys.getuid(), mut entry, mut buffer[0..PATH_CAP], mut found) != 0 || found == 0 { return .None }
+    let home = entry.words[if std.os.target() is .MacOs { 6 } else { 4 }]
+    let _ = PathSys.snprintf(mut out[0..PATH_CAP], c"%s", home)
+    let path = until_nul(out[0..PATH_CAP])
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+/// Changes the owner of `fd` if this user may.
+priv fn change_owner(fd: i32, uid: u32, gid: u32) needs { PathSys } {
+    try { let _ = PathSys.fchown(fd, uid, gid)? } catch { std.os.Errno { .. } => {} }
+}
+
+priv fn exp(x: f64) -> f64 needs { PathSys } { PathSys.exp(x) }
+
+priv fn is_directory(st: std.sys.CStat) -> bool { std.sys.stat_mode(st) & 0o170000 == 0o040000 }
+
+/// Whether `path` leads to a directory. A symlink counts only when `follow` is set.
+priv fn is_dir(path: [u8], follow: bool) -> bool needs { std.os.Libc, PathSys } {
+    try {
+        if follow { return is_directory(std.os.stat_bytes(path)?) }
+        provide { std.mem.Arena } {
+            let st = std.sys.zero_stat()
+            let _ = PathSys.lstat(std.ffi.CStr.from_bytes(path)?, mut st)?
+            is_directory(st)
+        }
+    } catch {
+        std.os.Errno { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}

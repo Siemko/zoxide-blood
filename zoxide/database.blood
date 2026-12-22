@@ -1,0 +1,264 @@
+/// The directories zoxide knows, and the file they live in.
+namespace zoxide
+
+/// Width of the timestamp and rank columns.
+priv const COLUMN_WIDTH: u64 = 10
+/// The smallest and largest rank the file can hold.
+priv const MIN_RANK: f64 = 0.01
+priv const MAX_RANK: f64 = 9999999.99
+priv const UTF8_BOM: [u8; 3] = b"\xEF\xBB\xBF"
+priv const MAX_SHOWN_ERRORS: u64 = 8
+priv const LINE_FORMAT: str = "expected: <timestamp> <rank> <path>"
+
+pub struct Database {
+    priv path: std.path.OsPath
+    priv entries: Vec<Dir>
+    priv dirty: bool
+    priv exclude: Vec<Pattern>
+}
+
+/// Reads the database of `config`, or starts an empty one. A database from before the text format
+/// is converted and saved right away. `notes` receives what the user should hear about.
+pub fn Database.open(move config: Config, mut notes: Vec<str>) -> Database needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } {
+    let direct = config.data_dir.join_str("db.txt")
+    let path = try { real_path(direct.view_of())? } catch { std.os.Errno { .. } => direct }
+    let db = Database { path, entries: [], dirty: false, exclude: move config.exclude }
+
+    if read_database(db.path)? is .Some(bytes) {
+        db.entries = try { parse(bytes.view_of())? } catch { e => fail unparsable(e, db.path) }
+        return db
+    }
+    try { create_dir_all(config.data_dir.view_of())? } catch {
+        std.os.Errno { code } =>
+            fail Error.os(code).context("unable to create data directory: ${config.data_dir.to_str_lossy()}"),
+    }
+    let legacy_path = config.legacy_data_dir.join_str("db.zo")
+    if read_database(legacy_path)? is .Some(bytes) { db.migrate(bytes.view_of(), legacy_path, mut notes)? }
+    db
+}
+
+/// An empty database that would be saved to `path`.
+pub fn Database.empty(move path: std.path.OsPath) -> Database {
+    Database { path, entries: [], dirty: false, exclude: [] }
+}
+
+priv fn read_database(path: std.path.OsPath) -> Option<std.bytes.Bytes> needs { std.os.Libc, PathSys } fails { Error } {
+    try { read_file(path)? } catch {
+        std.os.Errno { code } => fail Error.os(code).context("could not read from database: ${path.to_str_lossy()}"),
+    }
+}
+
+priv fn unparsable(e: Error, path: std.path.OsPath) -> Error {
+    e.clone().context("could not parse database: ${path.to_str_lossy()}")
+}
+
+priv fn Database.migrate(mut db: Database, bytes: [u8], from: std.path.OsPath, mut notes: Vec<str>) needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } {
+    notes.push(
+        "zoxide: migrating database to the new format\n  from: ${from.to_str_lossy()}\n  to:   ${db.path.to_str_lossy()}",
+    )
+    for dir in try { parse_legacy(bytes)? } catch { e => fail unparsable(e, from) } {
+        db.add_unchecked(dir.path, dir.rank, dir.last_accessed)
+    }
+    db.save()?
+    try { std.os.unlink_bytes(from.view_of())? } catch {
+        std.os.Errno { code } => {
+            notes.push("zoxide: could not remove legacy database: ${from.to_str_lossy()}: ${os_message(code)}")
+        },
+    }
+}
+
+/// Writes the database back if anything changed.
+pub fn Database.save(mut db: Database) needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } {
+    if !db.dirty { return }
+    try { write_file(db.path, serialize(db.entries).view_of())? } catch {
+        e => fail e.clone().context("could not write to database"),
+    }
+    db.dirty = false
+}
+
+pub fn Database.dirs(db: Database) -> view Vec<Dir> from { db } { db.entries }
+
+/// Whether there is something to save.
+pub fn Database.is_dirty(db: Database) -> bool { db.dirty }
+
+/// Raises the rank of `path` by `by`, which may be negative, or adds the directory.
+pub fn Database.add(mut db: Database, path: str, by: f64, now: u64) needs { std.os.Libc, PathSys } fails { Error } {
+    let _ = db.change(path, by, now)?
+}
+
+/// Like `add`, and marks the directory as used at `now`.
+pub fn Database.add_update(mut db: Database, path: str, by: f64, now: u64) needs { std.os.Libc, PathSys } fails { Error } {
+    if db.change(path, by, now)? is .Some(i) { db.entries[i].last_accessed = now }
+}
+
+/// Changes a rank and answers where the directory is, unless it was new or is excluded.
+priv fn Database.change(mut db: Database, path: str, by: f64, now: u64) -> Option<u64> needs { std.os.Libc, PathSys } fails { Error } {
+    if is_excluded(db, path) {
+        let _ = db.remove(path)
+        return .None
+    }
+    if !is_dir(path, true) { fail Error.new("not a directory: $path") }
+    let .Some(i) = db.position(path) else {
+        db.add_unchecked(path, at_least_zero(by), now)
+        return .None
+    }
+    db.entries[i].rank = at_least_zero(db.entries[i].rank + by)
+    db.dirty = true
+    .Some(i)
+}
+
+/// Adds `path` without looking for it first. Call `dedup` afterwards if it may be there already.
+pub fn Database.add_unchecked(mut db: Database, path: str, rank: f64, last_accessed: u64) {
+    if is_excluded(db, path) { return }
+    db.entries.push(Dir { path: path.clone(), rank, last_accessed })
+    db.dirty = true
+}
+
+/// Forgets `path`, and answers whether it was there.
+pub fn Database.remove(mut db: Database, path: str) -> bool {
+    let .Some(i) = db.position(path) else { return false }
+    drop_entry(mut db, i)
+    true
+}
+
+priv fn Database.position(db: Database, path: str) -> Option<u64> { db.entries.find_index({ dir => dir.path == path }) }
+
+/// Fills the place of entry `i` with the last one.
+priv fn drop_entry(mut db: Database, i: u64) {
+    let last = db.entries.len() - 1
+    db.entries.swap(i, last)
+    db.entries.truncate(last)
+    db.dirty = true
+}
+
+/// Shrinks every rank once their total passes `max_age`, and drops what falls below 1.
+pub fn Database.age(mut db: Database, max_age: f64) {
+    let total = 0.0
+    for dir in db.entries { total += dir.rank }
+    if total <= max_age { return }
+    let factor = 0.9 * max_age / total
+    let i = db.entries.len()
+    while i > 0 {
+        i -= 1
+        db.entries[i].rank *= factor
+        if db.entries[i].rank < 1.0 { drop_entry(mut db, i) }
+    }
+    db.dirty = true
+}
+
+/// Merges entries with the same path: their ranks add up and the latest visit counts.
+pub fn Database.dedup(mut db: Database) {
+    db.sort_by_path()
+    let i = db.entries.len()
+    while i > 1 {
+        i -= 1
+        if db.entries[i].path != db.entries[i - 1].path { continue }
+        let rank = db.entries[i].rank
+        let last_accessed = db.entries[i].last_accessed
+        db.entries[i - 1].rank += rank
+        if last_accessed > db.entries[i - 1].last_accessed { db.entries[i - 1].last_accessed = last_accessed }
+        drop_entry(mut db, i)
+    }
+}
+
+pub fn Database.sort_by_path(mut db: Database) {
+    let order = Vec.from_fn(db.entries.len(), { i => i })
+    order.sort_by({ a, b => std.text.cmp(db.entries[a].path, db.entries[b].path) })
+    // Equal paths get equal keys, so the sort that follows sees the same ties Rust's would.
+    let keys: Vec<i64> = Vec.filled(db.entries.len(), 0)
+    let key: i64 = 0
+    for i in 0..order.len() {
+        if i > 0 && db.entries[order[i]].path != db.entries[order[i - 1]].path { key += 1 }
+        keys[order[i]] = key
+    }
+    db.reorder(sorted_order(keys))
+}
+
+/// Orders the directories from the lowest score to the highest.
+pub fn Database.sort_by_score(mut db: Database, now: u64) {
+    db.reorder(sorted_order([total_order_key(dir.score(now)) for dir in db.entries]))
+}
+
+priv fn Database.reorder(mut db: Database, order: Vec<u64>) {
+    let old: Vec<Option<Dir>> = Vec.with_capacity(order.len())
+    for dir in move std.mem.take(mut db.entries) { old.push(.Some(move dir)) }
+    db.entries.reserve(order.len())
+    for i in order {
+        if move std.mem.take(mut old[i]) is .Some(dir) { db.entries.push(move dir) }
+    }
+    db.dirty = true
+}
+
+/// Whether `path` matches an excluded glob, or has a line break, which the file can't hold.
+priv fn is_excluded(db: Database, path: str) -> bool {
+    path.contains("\n") || path.contains("\r") || db.exclude.any({ glob => glob.matches(path) })
+}
+
+priv fn at_least_zero(x: f64) -> f64 { if x > 0.0 { x } else { 0.0 } }
+
+priv fn serialize(entries: Vec<Dir>) -> std.bytes.Bytes {
+    let size: u64 = 0
+    for dir in entries { size += 2 * (COLUMN_WIDTH + 1) + dir.path.len() + 1 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    for dir in entries {
+        // zoxide writes `NaN` here, which it then can't read back.
+        let rank = if dir.rank.is_nan() { MIN_RANK } else { limit(dir.rank, MIN_RANK, MAX_RANK) }
+        out.push_str(pad_start("${dir.last_accessed}", COLUMN_WIDTH, '0'))
+        out.push_byte('\t')
+        out.push_str(pad_start(std.text.fmt_f64_fixed_ties_even(rank, 2), COLUMN_WIDTH, '0'))
+        out.push_byte('\t')
+        out.push_str(dir.path)
+        out.push_byte('\n')
+    }
+    out
+}
+
+priv fn parse(file: [u8]) -> Vec<Dir> fails { Error } {
+    let bytes: [u8] = if file.starts_with(UTF8_BOM) { file[UTF8_BOM.len()..] } else { file }
+    let dirs: Vec<Dir> = []
+    let errors: Vec<str> = []
+    let line: u64 = 0
+    let at: u64 = 0
+    while at <= bytes.len() {
+        line += 1
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        try {
+            if parse_line(bytes[at..end])? is .Some(dir) { dirs.push(dir.clone()) }
+        } catch {
+            e => errors.push("line $line: ${e.inline()}"),
+        }
+        at = end + 1
+    }
+    if errors.is_empty() { return dirs }
+    let total = errors.len()
+    if total > MAX_SHOWN_ERRORS {
+        errors.truncate(MAX_SHOWN_ERRORS)
+        errors.push("... and ${total - MAX_SHOWN_ERRORS} more")
+    }
+    fail Error.new(std.text.join(errors, "\n"))
+}
+
+/// Reads one line, or answers `.None` for a blank one.
+priv fn parse_line(bytes: [u8]) -> Option<Dir> fails { Error } {
+    let whole = try { utf8(bytes)? } catch { e => fail e.clone().context("invalid UTF-8") }
+    let line: view str = if whole.ends_with("\r") { whole[..whole.len() - 1] } else { whole }
+    let time_at = skip_whitespace(line, 0)
+    if time_at == line.len() { return .None }
+    let time_end = find_whitespace(line, time_at)
+    let rank_at = skip_whitespace(line, time_end)
+    let rank_end = find_whitespace(line, rank_at)
+    if time_end == line.len() || rank_end == line.len() { fail Error.new(LINE_FORMAT) }
+
+    let time: view str = line[time_at..time_end]
+    let last_accessed = try { parse_uint(time, 0xFFFF_FFFF_FFFF_FFFF)? } catch {
+        e => fail e.clone().context("could not parse timestamp: $time"),
+    }
+    let rank_text: view str = line[rank_at..rank_end]
+    let rank = try { limit(parse_float(rank_text)?, MIN_RANK, MAX_RANK) } catch {
+        e => fail e.clone().context("could not parse rank: $rank_text"),
+    }
+    if rank.is_nan() { fail Error.new("could not parse rank: NaN") }
+    let path_at = skip_whitespace(line, rank_end)
+    if path_at == line.len() { fail Error.new(LINE_FORMAT) }
+    .Some(Dir { path: line[path_at..].clone(), rank, last_accessed })
+}

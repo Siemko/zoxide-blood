@@ -1,0 +1,128 @@
+/// Coloured text, and taking the colours out again.
+namespace zoxide_cli
+
+priv const RESET: str = "\u{1b}[0m"
+
+priv fn bold(s: str) -> str { "\u{1b}[1m$s$RESET" }
+priv fn heading(s: str) -> str { "\u{1b}[1m\u{1b}[4m$s:$RESET" }
+priv fn error_label() -> str { "\u{1b}[1m\u{1b}[31merror:$RESET" }
+/// What the user got right or could type instead.
+priv fn valid(s: str) -> str { "\u{1b}[32m$s$RESET" }
+/// What the user got wrong.
+priv fn invalid(s: str) -> str { "\u{1b}[33m$s$RESET" }
+
+/// Whether to colour what goes to descriptor `fd`.
+priv fn wants_color(fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if is_filled("NO_COLOR") { return false }
+    if is_filled("CLICOLOR_FORCE") { return true }
+    let asked = std.os.env_bytes("CLICOLOR")
+    if asked is .Some(value) && value.view_of().eq(b"0") { return false }
+    if !std.sys.Stdio.is_tty(fd) { return false }
+    let capable = match std.os.env_bytes("TERM") {
+        .Some(term) => !term.view_of().eq(b"dumb"),
+        .None => false,
+    }
+    capable || asked is .Some(_) || std.os.env_bytes("CI") is .Some(_)
+}
+
+priv fn is_filled(name: str) -> bool needs { std.sys.Env } {
+    match std.os.env_bytes(name) {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    }
+}
+
+/// Where a terminal stands while it reads escape sequences.
+@derive(Copy, Eq)
+priv enum Scan {
+    Text
+    Character
+    Escape
+    EscapeMiddle
+    CsiStart
+    CsiParams
+    CsiMiddle
+    CsiIgnore
+    DcsStart
+    DcsParams
+    DcsMiddle
+    DcsIgnore
+    DcsData
+    /// The text of an operating system command.
+    Osc
+    /// The text of the other string commands.
+    Quiet
+}
+
+/// `bytes`, which are UTF-8, without escape sequences and control characters, other than white space.
+priv fn plain(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let state: Scan = .Text
+    let at: u64 = 0
+    while at < bytes.len() {
+        while at < bytes.len() {
+            let b = bytes[at]
+            let shown = is_shown(state, b)
+            state = step(state, b) ?? state
+            if shown { break }
+            at += 1
+        }
+        while at < bytes.len() {
+            let b = bytes[at]
+            if state is .Character {
+                let size = std.text.scalar_len(b)
+                out.push_bytes(bytes[at..at + size])
+                at += size
+                state = .Text
+                continue
+            }
+            let shown = is_shown(.Text, b)
+            state = step(.Text, b) ?? state
+            if state is .Character { continue }
+            if !shown { break }
+            out.push_byte(b)
+            at += 1
+        }
+    }
+    out
+}
+
+/// Whether `b` shows on the screen when it comes while in `state`.
+priv fn is_shown(state: Scan, b: u8) -> bool {
+    if b == '\t' || b == '\n' || b == '\r' || b == 0x0C {
+        return state is .Text | .Escape | .EscapeMiddle | .CsiStart | .CsiParams | .CsiMiddle | .CsiIgnore
+    }
+    state is .Text && ((b >= ' ' && b <= '~') || starts_character(b))
+}
+
+priv fn starts_character(b: u8) -> bool { b >= 0xC2 && b <= 0xF4 }
+
+/// Where `b` leads from `state`, or `.None` if it stays there.
+priv fn step(state: Scan, b: u8) -> Option<Scan> {
+    if b == 0x18 || b == 0x1A { return .Some(.Text) }
+    if b == 0x1B { return .Some(.Escape) }
+    let middle = b >= ' ' && b <= '/'
+    let param = b >= '0' && b <= '?'
+    let private = b >= '<' && b <= '?'
+    let final = b >= '@' && b <= '~'
+    match state {
+        .Text | .Character => if starts_character(b) { .Some(.Character) } else { .None },
+        .Escape => match b {
+            '[' => .Some(.CsiStart),
+            ']' => .Some(.Osc),
+            'P' => .Some(.DcsStart),
+            'X' | '^' | '_' => .Some(.Quiet),
+            _ => if middle { .Some(.EscapeMiddle) } else if param || final { .Some(.Text) } else { .None },
+        },
+        .EscapeMiddle => if param || final { .Some(.Text) } else { .None },
+        .CsiStart => if middle { .Some(.CsiMiddle) } else if param { .Some(.CsiParams) } else if final { .Some(.Text) } else { .None },
+        .CsiParams => if middle { .Some(.CsiMiddle) } else if private { .Some(.CsiIgnore) } else if final { .Some(.Text) } else { .None },
+        .CsiMiddle => if param { .Some(.CsiIgnore) } else if final { .Some(.Text) } else { .None },
+        .CsiIgnore => if final { .Some(.Text) } else { .None },
+        .DcsStart => if middle { .Some(.DcsMiddle) } else if param { .Some(.DcsParams) } else if final { .Some(.DcsData) } else { .None },
+        .DcsParams => if middle { .Some(.DcsMiddle) } else if private { .Some(.DcsIgnore) } else if final { .Some(.DcsData) } else { .None },
+        .DcsMiddle => if param { .Some(.DcsIgnore) } else if final { .Some(.DcsData) } else { .None },
+        .DcsIgnore | .DcsData | .Quiet => if b == 0x9C { .Some(.Text) } else { .None },
+        .Osc => if b == 0x07 { .Some(.Text) } else { .None },
+    }
+}

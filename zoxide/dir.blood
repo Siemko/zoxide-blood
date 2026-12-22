@@ -1,0 +1,40 @@
+/// One directory of the database.
+namespace zoxide
+
+priv const HOUR: u64 = 60 * 60
+priv const DAY: u64 = 24 * HOUR
+priv const WEEK: u64 = 7 * DAY
+priv const MONTH: u64 = 30 * DAY
+priv const MAX_SHOWN_SCORE: f64 = 9999.0
+
+/// A directory, how much it has been used and when it was last used, in Unix seconds.
+pub struct Dir {
+    pub path: str
+    pub rank: f64
+    pub last_accessed: u64
+}
+
+/// The rank, weighted by how recent the last visit was.
+pub fn Dir.score(d: Dir, now: u64) -> f64 {
+    let age = if now > d.last_accessed { now - d.last_accessed } else { 0 }
+    if age < HOUR {
+        d.rank * 4.0
+    } else if age < DAY {
+        d.rank * 2.0
+    } else if age < WEEK {
+        d.rank * 0.5
+    } else {
+        d.rank * 0.25
+    }
+}
+
+/// The score, `separator` and the path, as `  12.0 /home`.
+pub fn Dir.show_scored(d: Dir, now: u64, separator: str) -> str {
+    let score = std.text.fmt_f64_fixed_ties_even(limit(d.score(now), 0.0, MAX_SHOWN_SCORE), 1)
+    "${pad_start(score, 6, ' ')}$separator${d.path}"
+}
+
+/// `x` moved into `low..=high`. A NaN stays one.
+priv fn limit(x: f64, low: f64, high: f64) -> f64 {
+    if x < low { low } else if x > high { high } else { x }
+}

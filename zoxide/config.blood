@@ -1,0 +1,107 @@
+/// The settings in `_ZO_*` environment variables.
+namespace zoxide
+
+priv const DEFAULT_MAX_AGE: f64 = 10000.0
+
+/// Where the database lives, where older versions kept it, and what stays out of it.
+pub struct Config {
+    pub data_dir: std.path.OsPath
+    pub legacy_data_dir: std.path.OsPath
+    pub exclude: Vec<Pattern>
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env, PathSys } fails { Error } {
+    let data_dir = data_dir_under(data_home())?
+    let legacy_data_dir = data_dir_under(legacy_data_home())?
+    Config { data_dir, legacy_data_dir, exclude: exclude_dirs()? }
+}
+
+/// Whether to print the directory before going there.
+pub fn echo() -> bool needs { std.sys.Env } { is_on("_ZO_ECHO") }
+
+/// Whether to follow symlinks when adding a directory.
+pub fn resolve_symlinks() -> bool needs { std.sys.Env } { is_on("_ZO_RESOLVE_SYMLINKS") }
+
+/// The total rank above which the database gets aged.
+pub fn max_age() -> f64 needs { std.sys.Env } fails { Error } {
+    let .Some(raw) = std.os.env_bytes("_ZO_MAXAGE") else { return DEFAULT_MAX_AGE }
+    let text = try { raw.to_str()? } catch { std.Malformed { .. } => fail Error.new("invalid unicode in _ZO_MAXAGE") }
+    try { parse_uint(text, 0xFFFF_FFFF)?.to_f64() } catch {
+        e => fail e.clone().context("unable to parse _ZO_MAXAGE as integer: $text"),
+    }
+}
+
+/// The variable `name` as a path, unless it is unset or empty.
+priv fn env_path(name: str) -> Option<std.path.OsPath> needs { std.sys.Env } {
+    match move std.os.env_bytes(name) {
+        .Some(raw) => if raw.is_empty() { .None } else { .Some(std.path.OsPath.from_owned_bytes(move raw)) },
+        .None => .None,
+    }
+}
+
+priv fn is_on(name: str) -> bool needs { std.sys.Env } {
+    match std.os.env_bytes(name) {
+        .Some(raw) => raw.view_of().eq(b"1"),
+        .None => false,
+    }
+}
+
+priv fn home_dir() -> Option<std.path.OsPath> needs { std.sys.Env, PathSys } {
+    match move env_path("HOME") {
+        .Some(home) => .Some(home),
+        .None => passwd_home(),
+    }
+}
+
+priv fn under_home(below: str) -> Option<std.path.OsPath> needs { std.sys.Env, PathSys } {
+    match home_dir() {
+        .Some(home) => .Some(home.join_str(below)),
+        .None => .None,
+    }
+}
+
+/// The base directory for user data, which follows the XDG rules on macOS too.
+priv fn data_home() -> Option<std.path.OsPath> needs { std.sys.Env, PathSys } {
+    if env_path("XDG_DATA_HOME") is .Some(xdg) && xdg.is_absolute() { return .Some(xdg.clone()) }
+    under_home(".local/share")
+}
+
+priv fn legacy_data_home() -> Option<std.path.OsPath> needs { std.sys.Env, PathSys } {
+    if std.os.target() is .MacOs { under_home("Library/Application Support") } else { data_home() }
+}
+
+priv fn data_dir_under(base: Option<std.path.OsPath>) -> std.path.OsPath needs { std.sys.Env } fails { Error } {
+    let dir = match move std.os.env_bytes("_ZO_DATA_DIR") {
+        .Some(raw) => std.path.OsPath.from_owned_bytes(move raw),
+        .None => match base {
+            .Some(home) => home.join_str("zoxide"),
+            .None => fail Error.new("could not find data directory, please set _ZO_DATA_DIR manually"),
+        },
+    }
+    if !dir.is_absolute() { fail Error.new("_ZO_DATA_DIR must be an absolute path") }
+    dir
+}
+
+/// The home directory unless `_ZO_EXCLUDE_DIRS` says otherwise.
+priv fn exclude_dirs() -> Vec<Pattern> needs { std.sys.Env, PathSys } fails { Error } {
+    let out: Vec<Pattern> = []
+    let .Some(raw) = std.os.env_bytes("_ZO_EXCLUDE_DIRS") else {
+        if home_dir() is .Some(home) && home.is_valid_utf8() {
+            out.push(Pattern.new(Pattern.escape(home.to_str_lossy()))?)
+        }
+        return out
+    }
+    let list = raw.view_of()
+    let at: u64 = 0
+    while at <= list.len() {
+        let end = std.bytes.find_byte(list, at, list.len(), ':')
+        let text = try { std.bytes.to_str(list[at..end])? } catch {
+            std.Malformed { .. } => fail Error.new("invalid unicode in _ZO_EXCLUDE_DIRS"),
+        }
+        out.push(try { Pattern.new(text)? } catch {
+            e => fail e.clone().context("invalid glob in _ZO_EXCLUDE_DIRS: $text"),
+        })
+        at = end + 1
+    }
+    out
+}

@@ -1,0 +1,144 @@
+/// The two commands that let the user choose in fzf.
+namespace zoxide_cli
+
+/// How wide the score column is with its separator.
+priv const SCORE_WIDTH: u64 = 7
+
+priv const EDIT_KEYS: str = "btab:up,ctrl-r:reload(zoxide edit reload),ctrl-d:reload(zoxide edit delete {2..}),ctrl-w:reload(zoxide edit increment {2..}),ctrl-s:reload(zoxide edit decrement {2..}),ctrl-z:ignore,double-click:ignore,enter:abort,start:reload(zoxide edit reload),tab:down"
+priv const EDIT_HEADER: str = "ctrl-r:reload   \tctrl-d:delete\nctrl-w:increment\tctrl-s:decrement\n\n SCORE\tPATH"
+
+priv fn query_interactive(mut db: zoxide.Database, mut q: zoxide.Query, now: u64, exclude: Option<str>, scored: bool) needs { std.os.Libc, std.sys.Env, std.sys.Process, zoxide.PathSys } fails { zoxide.Error, Silent } {
+    let options = std.os.env_bytes("_ZO_FZF_OPTS")
+    let fzf = if options is .Some(value) {
+        spawn_fzf([], ["FZF_DEFAULT_OPTS=${std.text.from_utf8_lossy(value.view_of())}"])?
+    } else {
+        spawn_with_preview([
+            "--exact", "--no-sort", "--bind=ctrl-z:ignore,btab:up,tab:down", "--cycle", "--keep-right", "--border=sharp",
+            "--height=45%", "--info=inline", "--layout=reverse", "--tabstop=1", "--exit-0",
+        ])?
+    }
+    while q.next(mut db) is .Some(dir) {
+        if is_path(exclude, dir.path) { continue }
+        let line = dir.show_scored(now, "\t")
+        line.push("\0")
+        // fzf may choose before it has seen everything.
+        try { fzf.write_all(line)? } catch {
+            e => {
+                if e.kind is .BrokenPipe { break }
+                fzf.abort()
+                fail zoxide.Error.io(e).context("could not write to fzf")
+            },
+        }
+    }
+    let selection = finish(move fzf)?
+    if scored { return print(selection, "stdout")? }
+    if selection.len() < SCORE_WIDTH || !selection.is_char_boundary(SCORE_WIDTH) {
+        fail zoxide.Error.new("could not read selection from fzf")
+    }
+    print(selection[SCORE_WIDTH..], "stdout")?
+}
+
+/// Without an action this opens fzf, whose key bindings then run the actions.
+priv fn edit(m: Matches) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, zoxide.PathSys } fails { zoxide.Error, Silent } {
+    let now = current_time()?
+    let db = open_database()?
+    if m.command == "zoxide edit" {
+        db.sort_by_score(now)
+        db.save()?
+        let _ = finish(spawn_with_preview([
+            "--exact", "--no-sort", "--bind=$EDIT_KEYS", "--cycle", "--keep-right", "--border=sharp",
+            "--border-label=  zoxide-edit  ", "--header=$EDIT_HEADER", "--info=inline", "--layout=reverse",
+            "--padding=1,0,0,0", "--color=label:bold", "--tabstop=1",
+        ])?)?
+        return
+    }
+
+    let path = m.text("path") ?? ""
+    match m.command {
+        "zoxide edit decrement" => db.add(path, -1.0, now)?,
+        "zoxide edit delete" => { let _ = db.remove(path) },
+        "zoxide edit increment" => db.add(path, 1.0, now)?,
+        _ => {},
+    }
+    db.save()?
+    let out = std.bytes.Bytes.new()
+    let i = db.dirs().len()
+    while i > 0 {
+        i -= 1
+        out.push_str(db.dirs()[i].show_scored(now, "\t"))
+        out.push_byte(0)
+    }
+    print(out.view_of(), "fzf")?
+}
+
+/// Starts fzf with a preview of each directory, made by `ls` in colour and run by plain `sh`.
+priv fn spawn_with_preview(move args: Vec<str>) -> std.sys.IoChild needs { std.os.Libc, std.sys.Env, std.sys.Process, zoxide.PathSys } fails { zoxide.Error } {
+    args.push(if std.os.target() is .Linux {
+        "--preview=\\command -p ls -Cp --color=always --group-directories-first {2..}"
+    } else {
+        "--preview=\\command -p ls -Cp {2..}"
+    })
+    args.push("--preview-window=down,30%,sharp")
+    spawn_fzf(args, ["CLICOLOR=1", "CLICOLOR_FORCE=1", "SHELL=sh"])?
+}
+
+/// Starts fzf with `args` and with `variables` set on top of the environment.
+priv fn spawn_fzf(args: Vec<str>, variables: Vec<str>) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process, zoxide.PathSys } fails { zoxide.Error } {
+    let command = std.sys.command("fzf")
+    for arg in ["--delimiter=\t", "--nth=2", "--read0"] { std.sys.arg(mut command, arg) }
+    for arg in args { std.sys.arg(mut command, arg) }
+    let env: Vec<str> = []
+    for entry in std.os.environ_bytes() {
+        let text = std.text.from_utf8_lossy(entry.view_of())
+        if !variables.any({ v => same_name(v, text) }) { env.push(text) }
+    }
+    for v in variables { env.push(v.clone()) }
+    command.env = .Some(move env)
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try { std.sys.spawn_io(command, options)? } catch {
+        e => {
+            if e.kind is .NotFound { fail zoxide.Error.new("could not find fzf, is it installed?") }
+            fail zoxide.Error.io(e).context("could not launch fzf")
+        },
+    }
+}
+
+/// Whether two `NAME=value` entries are about the same variable.
+priv fn same_name(a: str, b: str) -> bool {
+    let end = a.find_byte_in(0, a.len(), '=')
+    b.len() > end && b.byte(end) == '=' && a[..end] == b[..end]
+}
+
+/// Waits for fzf to end, and answers what it printed.
+priv fn finish(move fzf: std.sys.IoChild) -> str needs { std.sys.Process, zoxide.PathSys } fails { zoxide.Error, Silent } {
+    fzf.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let problem: Option<zoxide.Error> = try {
+        while fzf.read_stdout_some(mut out)? > 0 {}
+        .None
+    } catch {
+        e => .Some(zoxide.Error.io(e)),
+    }
+    if problem is .None && !out.view_of().is_valid_utf8() {
+        problem = .Some(zoxide.Error.new("stream did not contain valid UTF-8"))
+    }
+    let status = try { fzf.close_exit()? } catch { e => fail zoxide.Error.io(e).context("wait failed on fzf") }
+    if problem is .Some(e) { fail e.clone().context("failed to read from fzf") }
+    match status {
+        .Code { code } => {
+            if code == 0 { return std.text.from_utf8_lossy(out.view_of()) }
+            if code == 130 { fail Silent { code } }
+            if code == 1 { fail zoxide.Error.new("no match found") }
+            if code == 2 { fail zoxide.Error.new("fzf returned an error") }
+            if code >= 128 && code < 255 { fail zoxide.Error.new("fzf was terminated") }
+            fail zoxide.Error.new("fzf returned an unknown error")
+        },
+        _ => fail zoxide.Error.new("fzf was terminated"),
+    }
+}

@@ -1,0 +1,100 @@
+/// The integration script for tcsh.
+namespace zoxide
+
+priv fn tcsh_script(opts: InitOptions) -> str {
+    let out = ""
+    let pwd = if opts.resolve_symlinks { "pwd -P" } else { "pwd -L" }
+    out.push(r#"# =============================================================================
+#
+# Hook configuration for zoxide.
+#"#)
+    if opts.hook != .None {
+        out.push(r#"
+
+# Hook to add new entries to the database."#)
+        if opts.hook == .Prompt {
+            out.push(r#"
+alias __zoxide_hook 'zoxide add -- "`"#)
+            out.push(pwd)
+            out.push(r#"`"'"#)
+        } else if opts.hook == .Pwd {
+            out.push(r#"
+set __zoxide_pwd_old = "`"#)
+            out.push(pwd)
+            out.push(r#"`"
+alias __zoxide_hook 'set __zoxide_pwd_tmp = "`"#)
+            out.push(pwd)
+            out.push(r#"`"; test "$__zoxide_pwd_tmp" != "$__zoxide_pwd_old" && zoxide add -- "$__zoxide_pwd_tmp"; set __zoxide_pwd_old = "$__zoxide_pwd_tmp"'"#)
+        }
+        out.push(r#"
+
+# Initialize hook.
+set __zoxide_precmd = "`alias precmd`"
+if ( "$__zoxide_precmd" !~ *__zoxide_hook* ) then
+    if ( "$__zoxide_precmd" == "" ) then
+        alias precmd '__zoxide_hook'
+    else
+        alias precmd "$__zoxide_precmd"';__zoxide_hook'
+    endif
+endif
+unset __zoxide_precmd"#)
+    }
+    out.push(r#"
+
+# =============================================================================
+#
+# When using zoxide with --no-cmd, alias these internal functions as desired.
+#
+
+# Jump to a directory using only keywords.
+alias __zoxide_z 'set __zoxide_args = (\!*)\
+if ("$#__zoxide_args" == 0) then\
+    cd ~\
+else\
+    if ("$#__zoxide_args" == 1 && "$__zoxide_args[1]" == "-") then\
+        cd -\
+    else if ("$#__zoxide_args" == 1 && -d "$__zoxide_args[1]") then\
+        cd "$__zoxide_args[1]"\
+    else\
+        set __zoxide_pwd = "`"#)
+    out.push(pwd)
+    out.push(r#"`"\
+        set __zoxide_result = "`zoxide query --exclude '"'"'$__zoxide_pwd'"'"' -- $__zoxide_args`" && cd "$__zoxide_result"\
+    endif\
+endif'
+
+# Jump to a directory using interactive search.
+alias __zoxide_zi 'set __zoxide_args = (\!*)\
+set __zoxide_pwd = "`"#)
+    out.push(pwd)
+    out.push(r#"`"\
+set __zoxide_result = "`zoxide query --exclude '"'"'$__zoxide_pwd'"'"' --interactive -- $__zoxide_args`" && cd "$__zoxide_result"'
+
+# =============================================================================
+#
+# Commands for zoxide. Disable these using --no-cmd.
+#"#)
+    if opts.cmd is .Some(cmd) {
+        out.push(r#"
+
+alias "#)
+        out.push(cmd)
+        out.push(r#" __zoxide_z
+alias "#)
+        out.push(cmd)
+        out.push("i __zoxide_zi")
+    } else {
+        out.push(r#"
+
+# -- not configured --"#)
+    }
+    out.push(r#"
+
+# =============================================================================
+#
+# To initialize zoxide, add this to your shell configuration file (usually ~/.tcshrc):
+#
+#     zoxide init tcsh > ~/.zoxide.tcsh
+#     source ~/.zoxide.tcsh"#)
+    out
+}

@@ -1,0 +1,10 @@
+/// `zoxide`: a smarter cd command. This package reads the command line and prints; the work is
+/// done by the `zoxide` library.
+Package {
+    name: "zoxide_cli"
+    version: "0.11.0"
+    entry: "zoxide_cli.main"
+    caps: [.Env, .Process, .Stdio, .Clock, .Random]
+    deps: [Dep { name: "zoxide", caps: [.Env, .Process], allow_ffi: true }]
+    ffi: Ffi {}
+}

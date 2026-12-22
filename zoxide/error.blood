@@ -1,0 +1,68 @@
+/// Errors that say what failed and why, printed as anyhow prints them.
+namespace zoxide
+
+/// What went wrong: the outermost message first, then its causes.
+@derive(Eq)
+pub struct Error {
+    pub chain: Vec<str>
+}
+
+pub fn Error.new(message: str) -> Error { Error { chain: [message.clone()] } }
+
+/// The operating system's text for `code`, as `No such file or directory (os error 2)`.
+pub fn Error.os(code: i32) -> Error needs { PathSys } { Error.new(os_message(code)) }
+
+/// What `std.sys` reports, in the words of the operating system.
+pub fn Error.io(e: std.sys.IoError) -> Error needs { PathSys } {
+    Error.os(match e.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN,
+        .Invalid | .UnexpectedEof => std.os.EINVAL,
+        .Other { code } => code,
+    })
+}
+
+/// Puts `message` in front, with everything so far as its cause.
+pub fn Error.context(move e: Error, message: str) -> Error {
+    let chain: Vec<str> = [message.clone()]
+    chain.append_move(move e.chain)
+    Error { chain }
+}
+
+/// The message and its causes on one line, as `could not read x: Permission denied`.
+pub fn Error.inline(e: Error) -> str {
+    let out = ""
+    for i in 0..e.chain.len() {
+        if i > 0 { out.push(": ") }
+        out.push(e.chain[i])
+    }
+    out
+}
+
+/// The message, then its causes indented under `Caused by:`, numbered when there are several.
+pub fn Error.report(e: Error) -> str {
+    let out = e.chain[0].clone()
+    let causes = e.chain.len() - 1
+    if causes == 0 { return out }
+    out.push("\n\nCaused by:")
+    for i in 0..causes {
+        out.push("\n")
+        let hang = if causes > 1 { "       " } else { "    " }
+        out.push(if causes > 1 { "${pad_start("$i", 5, ' ')}: " } else { hang })
+        out.push(e.chain[i + 1].replace("\n", "\n$hang"))
+    }
+    out
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) { s.push(x.inline()) }
+}
+
+priv fn os_message(code: i32) -> str needs { PathSys } { "${strerror(code)} (os error $code)" }

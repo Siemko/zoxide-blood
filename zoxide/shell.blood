@@ -1,0 +1,50 @@
+/// The scripts that hook zoxide into a shell.
+namespace zoxide
+
+@derive(Copy, Eq)
+pub enum Shell {
+    Bash
+    Elvish
+    Fish
+    Nushell
+    Posix
+    Powershell
+    Tcsh
+    Xonsh
+    Zsh
+}
+
+/// When the shell adds the current directory to the database.
+@derive(Copy, Eq)
+pub enum Hook {
+    None
+    /// At every prompt.
+    Prompt
+    /// After every change of directory.
+    Pwd
+}
+
+pub struct InitOptions {
+    /// The name of the jump command, which with an `i` added also names the interactive one.
+    /// `.None` defines neither.
+    pub cmd: Option<str> = .Some("z")
+    pub hook: Hook = .Pwd
+    /// Print the directory before going there.
+    pub echo: bool = false
+    pub resolve_symlinks: bool = false
+}
+
+/// The script for `shell`, without a final newline.
+pub fn init_script(shell: Shell, opts: InitOptions) -> str {
+    match shell {
+        .Bash => bash_script(opts),
+        .Elvish => elvish_script(opts),
+        .Fish => fish_script(opts),
+        .Nushell => nushell_script(opts),
+        .Posix => posix_script(opts),
+        .Powershell => powershell_script(opts),
+        .Tcsh => tcsh_script(opts),
+        .Xonsh => xonsh_script(opts),
+        .Zsh => zsh_script(opts),
+    }
+}

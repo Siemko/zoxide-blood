@@ -1,0 +1,248 @@
+/// Reading the command line by the rules of clap, the library the original uses.
+///
+/// clap handles an argument that takes values only once the next one begins. So a bad value goes
+/// unreported when something worse follows it.
+namespace zoxide_cli
+
+/// Ends the program with `text`, on standard output when `code` is 0.
+priv struct Stop {
+    code: u8
+    text: str
+}
+
+/// An argument whose values are still coming in.
+pub struct Pending {
+    name: str
+    values: Vec<std.bytes.Bytes> = []
+}
+
+pub struct Value {
+    name: str
+    bytes: std.bytes.Bytes
+}
+
+/// What the user typed.
+pub struct Matches {
+    /// The path of the command, as `zoxide import z`.
+    command: str
+    /// The names of the arguments used, in order, with `ALL_ARGS` when any of the command's own is.
+    used: Vec<str> = []
+    values: Vec<Value> = []
+    pending: Option<Pending> = .None
+}
+
+pub fn Matches.has(m: Matches, name: str) -> bool { m.used.contains(name) }
+
+/// Every value of `name`, as typed.
+pub fn Matches.all(m: Matches, name: str) -> Vec<std.bytes.Bytes> { [v.bytes.clone() for v in m.values if v.name == name] }
+
+pub fn Matches.texts(m: Matches, name: str) -> Vec<str> { [std.text.from_utf8_lossy(v.bytes.view_of()) for v in m.values if v.name == name] }
+
+pub fn Matches.text(m: Matches, name: str) -> Option<str> {
+    for v in m.values {
+        if v.name == name { return .Some(std.text.from_utf8_lossy(v.bytes.view_of())) }
+    }
+    .None
+}
+
+/// Reads `args[at..]` as the arguments of `cmd`.
+priv fn parse(cmd: Command, args: Vec<std.bytes.Bytes>, from: u64) -> Matches fails { Stop } {
+    let m = Matches { command: cmd.path.clone() }
+    let at = from
+    // An option has come and its value is next.
+    let waiting = false
+    let only_values = false
+    let filled = false
+    while at < args.len() {
+        let arg = args[at].view_of()
+        at += 1
+        if !only_values {
+            if !waiting && find_subcommand(cmd, arg) is .Some(i) {
+                let inner = parse(cmd.subcommands[i], args, at)?
+                m.command = inner.command.clone()
+                m.used.append_move(move inner.used)
+                m.values.append_move(move inner.values)
+                return m
+            }
+            if arg.eq(b"--") {
+                only_values = true
+                continue
+            }
+            if arg.starts_with(b"--") {
+                waiting = parse_long(cmd, mut m, arg[2..], args, at)?
+                continue
+            }
+            if arg.len() > 1 && arg[0] == '-' {
+                waiting = parse_short(cmd, mut m, arg[1..])?
+                continue
+            }
+            if waiting {
+                add_pending(mut m, arg)
+                waiting = false
+                continue
+            }
+        }
+        let .Some(i) = cmd.args.find_index({ a => a.positional && (a.many || !filled) }) else {
+            let _ = try resolve(cmd, mut m)
+            fail not_expected(cmd, arg, only_values)
+        }
+        let positional: view Arg = cmd.args[i]
+        if !positional.many || !is_pending(m, positional.name) {
+            resolve(cmd, mut m)?
+            m.pending = .Some(Pending { name: positional.name.clone() })
+        }
+        add_pending(mut m, arg)
+        filled = true
+    }
+    resolve(cmd, mut m)?
+    validate(cmd, m)?
+    m
+}
+
+priv fn find_subcommand(cmd: Command, typed: [u8]) -> Option<u64> {
+    cmd.subcommands.find_index({ sub => typed.eq(name_of(sub)) })
+}
+
+priv fn is_pending(m: Matches, name: str) -> bool {
+    match m.pending {
+        .Some(p) => p.name == name,
+        .None => false,
+    }
+}
+
+priv fn add_pending(mut m: Matches, value: [u8]) {
+    if move std.mem.take(mut m.pending) is .Some(p) {
+        p.values.push(owned(value))
+        m.pending = .Some(move p)
+    }
+}
+
+priv fn owned(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+/// Takes in the argument whose values were still coming.
+priv fn resolve(cmd: Command, mut m: Matches) fails { Stop } {
+    if move std.mem.take(mut m.pending) is .Some(p) {
+        for arg in cmd.args {
+            if arg.name == p.name { take(cmd, mut m, arg, p.values)? }
+        }
+    }
+}
+
+/// Takes in `arg` with all its values.
+priv fn take(cmd: Command, mut m: Matches, arg: Arg, values: Vec<std.bytes.Bytes>) fails { Stop } {
+    resolve(cmd, mut m)?
+    if takes_value(arg) && values.is_empty() { fail value_missing(arg) }
+    if arg.kind is .Help { fail Stop { code: 0, text: help(cmd) } }
+    if arg.kind is .Version { fail Stop { code: 0, text: "${version_name(cmd)}\n" } }
+    if !arg.many && m.has(arg.name) {
+        m.used.retain({ name => name != arg.name })
+        fail used_twice(cmd, arg)
+    }
+    mark_used(mut m, arg)
+    for value in values {
+        check_value(cmd, arg, value.view_of())?
+        m.values.push(Value { name: arg.name.clone(), bytes: value.clone() })
+    }
+}
+
+priv fn mark_used(mut m: Matches, arg: Arg) {
+    if !m.has(arg.name) { m.used.push(arg.name.clone()) }
+    if in_group(arg) && !m.has(ALL_ARGS) { m.used.push(ALL_ARGS.clone()) }
+}
+
+priv fn check_value(cmd: Command, arg: Arg, value: [u8]) fails { Stop } {
+    let text = std.text.from_utf8_lossy(value)
+    match arg.kind {
+        .Path => if value.len() == 0 { fail value_missing(arg) },
+        .Choice => {
+            if value.len() == 0 { fail value_missing(arg) }
+            if !arg.choices.contains(text) && text != arg.hidden_choice { fail not_a_choice(arg, text) }
+        },
+        .Text | .Float => {
+            if !value.is_valid_utf8() { fail not_utf8(cmd) }
+            if arg.kind is .Float {
+                try { let _ = zoxide.parse_float(text)? } catch { e => fail bad_value(arg, text, e.inline()) }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Reads an argument that started with `--`, and answers whether its value comes next. `args[at..]`
+/// is what follows it.
+priv fn parse_long(cmd: Command, mut m: Matches, typed: [u8], args: Vec<std.bytes.Bytes>, at: u64) -> bool fails { Stop } {
+    let equals = std.bytes.find_byte(typed, 0, typed.len(), '=')
+    let name: [u8] = typed[..equals]
+    let .Some(i) = cmd.args.find_index({ a => !a.positional && (name.eq(a.name) || (name.len() > 0 && name.eq(a.alias))) }) else {
+        let _ = try resolve(cmd, mut m)
+        fail unknown_long(cmd, mut m, std.text.from_utf8_lossy(name), args, at)
+    }
+    let arg: view Arg = cmd.args[i]
+    if takes_value(arg) { return take_option(cmd, mut m, arg, if equals < typed.len() { .Some(typed[equals + 1..]) } else { .None })? }
+    if equals < typed.len() {
+        let shown = [name.clone() for name in m.used if !cmd.args.any({ a => a.required && a.name == name })]
+        shown.push(arg.name.clone())
+        let _ = try resolve(cmd, mut m)
+        fail value_unwanted(cmd, arg, std.text.from_utf8_lossy(typed[equals + 1..]), shown)
+    }
+    take(cmd, mut m, arg, [])?
+    false
+}
+
+/// Reads the letters after a single `-`, and answers whether a value comes next.
+priv fn parse_short(cmd: Command, mut m: Matches, typed: [u8]) -> bool fails { Stop } {
+    let text_end = try { std.bytes.validate_utf8(typed)?; typed.len() } catch { std.Malformed { at } => at }
+    let at: u64 = 0
+    while at < typed.len() {
+        let end = if at < text_end { at + std.text.scalar_len(typed[at]) } else { typed.len() }
+        let letter = std.text.from_utf8_lossy(typed[at..end])
+        at = end
+        let .Some(i) = cmd.args.find_index({ a => a.short == letter }) else {
+            let _ = try resolve(cmd, mut m)
+            fail unknown_argument(cmd, "-$letter", has_positional(cmd))
+        }
+        let arg: view Arg = cmd.args[i]
+        if takes_value(arg) {
+            if at == typed.len() { return take_option(cmd, mut m, arg, .None)? }
+            return take_option(cmd, mut m, arg, .Some(typed[if typed[at] == '=' { at + 1 } else { at }..]))?
+        }
+        take(cmd, mut m, arg, [])?
+    }
+    false
+}
+
+/// Takes in the option `arg`, or answers that its value comes next.
+priv fn take_option(cmd: Command, mut m: Matches, arg: Arg, value: Option<[u8]>) -> bool fails { Stop } {
+    if value is .Some(bytes) {
+        take(cmd, mut m, arg, [owned(bytes)])?
+        return false
+    }
+    resolve(cmd, mut m)?
+    m.pending = .Some(Pending { name: arg.name.clone() })
+    true
+}
+
+priv fn has_positional(cmd: Command) -> bool { cmd.args.any({ arg => arg.positional }) }
+
+/// Checks what can only be seen once every argument is in.
+priv fn validate(cmd: Command, m: Matches) fails { Stop } {
+    if cmd.needs_subcommand {
+        if m.used.is_empty() { fail Stop { code: USAGE_ERROR, text: help(cmd) } }
+        fail subcommand_missing(cmd)
+    }
+    for name in m.used {
+        for arg in cmd.args {
+            if arg.name != name || arg.conflicts.is_empty() || !m.has(arg.conflicts) { continue }
+            for other in cmd.args {
+                if other.name == arg.conflicts { fail conflict(cmd, arg, other, [n.clone() for n in m.used if n != other.name && n != ALL_ARGS]) }
+            }
+        }
+    }
+    for arg in cmd.args {
+        if arg.required && !m.has(arg.name) { fail argument_missing(cmd, arg, [n.clone() for n in m.used if n != ALL_ARGS]) }
+    }
+}

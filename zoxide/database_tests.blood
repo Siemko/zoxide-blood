@@ -1,0 +1,108 @@
+/// zoxide's own tests, from `src/db/mod.rs`, `src/db/stream.rs` and `src/util.rs`.
+namespace zoxide
+
+priv const NOW: u64 = 946684800
+
+priv fn open_in(dir: str) -> Database needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } {
+    let path = std.path.OsPath.from_str(dir)
+    let notes: Vec<str> = []
+    let db = Database.open(Config { data_dir: path.clone(), legacy_data_dir: move path, exclude: [] }, mut notes)?
+    assert notes.is_empty()
+    db
+}
+
+test "add" {
+    provide { std.sys.Host, std.os.Libc, PathSys } {
+        let data_dir_temp = std.test.TempDir.with_prefix("zoxide")?
+        defer std.test.TempDir.close_quiet(move data_dir_temp)
+        let data_dir = std.test.TempDir.path(data_dir_temp).clone()
+        let target_temp = std.test.TempDir.with_prefix("zoxide")?
+        defer std.test.TempDir.close_quiet(move target_temp)
+        let target = std.test.TempDir.path(target_temp).clone()
+        let db = open_in(data_dir)?
+        db.add(target, 1.0, NOW)?
+        db.add(target, 1.0, NOW)?
+        db.save()?
+
+        let db = open_in(data_dir)?
+        assert db.dirs().len() == 1
+        assert db.dirs()[0].path == target
+        assert db.dirs()[0].rank == 2.0
+        assert db.dirs()[0].last_accessed == NOW
+    }
+}
+
+test "open_with_utf8_bom" {
+    provide { std.sys.Host, std.os.Libc, PathSys } {
+        let data_dir_temp = std.test.TempDir.with_prefix("zoxide")?
+        defer std.test.TempDir.close_quiet(move data_dir_temp)
+        let data_dir = std.test.TempDir.path(data_dir_temp).clone()
+        std.sys.Fs.write("$data_dir/db.txt", std.bytes.of_str("\u{FEFF}0946684800\t0000002.00\t/foo/bar\n"))?
+        let db = open_in(data_dir)?
+        assert db.dirs().len() == 1
+        assert db.dirs()[0].path == "/foo/bar"
+        assert db.dirs()[0].rank == 2.0
+        assert db.dirs()[0].last_accessed == NOW
+    }
+}
+
+test "remove" {
+    provide { std.sys.Host, std.os.Libc, PathSys } {
+        let data_dir_temp = std.test.TempDir.with_prefix("zoxide")?
+        defer std.test.TempDir.close_quiet(move data_dir_temp)
+        let data_dir = std.test.TempDir.path(data_dir_temp).clone()
+        let db = open_in(data_dir)?
+        db.add_unchecked("/foo/bar", 1.0, NOW)
+        db.save()?
+
+        db = open_in(data_dir)?
+        assert db.remove("/foo/bar")
+        db.save()?
+
+        db = open_in(data_dir)?
+        assert db.dirs().is_empty()
+        assert !db.remove("/foo/bar")
+    }
+}
+
+test "write_preserves_permissions" {
+    provide { std.sys.Host, std.os.Libc, PathSys } {
+        let dir_temp = std.test.TempDir.with_prefix("zoxide")?
+        defer std.test.TempDir.close_quiet(move dir_temp)
+        let dir = std.test.TempDir.path(dir_temp).clone()
+        let path = "$dir/db.txt"
+        std.sys.Fs.write(path, std.bytes.of_str("old"))?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["chmod", "600", path.clone()]))?
+
+        write_file(std.path.OsPath.from_str(path), "new")?
+
+        assert std.sys.Fs.read_text(path)? == "new"
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+    }
+}
+
+priv fn matches(keywords: Vec<str>, path: str) -> bool {
+    matches_keywords(path, [to_lowercase(keyword) for keyword in keywords])
+}
+
+test "query" {
+    // Case normalization
+    assert matches(["fOo", "bAr"], "/foo/bar")
+    // Last component
+    assert matches(["ba"], "/foo/bar")
+    assert !matches(["fo"], "/foo/bar")
+    // Slash as suffix
+    assert !matches(["foo/"], "/foo")
+    assert matches(["foo/"], "/foo/bar")
+    assert !matches(["foo/"], "/foo/bar/baz")
+    assert !matches(["foo", "/"], "/foo")
+    assert matches(["foo", "/"], "/foo/bar")
+    assert matches(["foo", "/"], "/foo/bar/baz")
+    // Split components
+    assert matches(["/", "fo", "/", "ar"], "/foo/bar")
+    assert matches(["oo/ba"], "/foo/bar")
+    // Overlap
+    assert !matches(["foo", "o", "bar"], "/foo/bar")
+    assert !matches(["/foo/", "/bar"], "/foo/bar")
+    assert matches(["/foo/", "/bar"], "/foo/baz/bar")
+}

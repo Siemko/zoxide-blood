@@ -1,0 +1,145 @@
+/// Usage lines and help pages.
+namespace zoxide_cli
+
+/// The zoxide release this follows.
+priv const VERSION: str = "0.11.0"
+
+/// Stands for every argument of a command at once in the list of those already used.
+priv const ALL_ARGS: str = "*"
+
+/// A positional argument as `<PATHS>...`, or `[PATHS]...` when it can be left out.
+priv fn placeholder(arg: Arg, required: bool) -> str {
+    let dots = if arg.many { "..." } else { "" }
+    if required { "<${arg.value}>$dots" } else { "[${arg.value}]$dots" }
+}
+
+/// An argument as errors name it, such as `--score <SCORE>`.
+priv fn label(arg: Arg) -> str {
+    if arg.positional { return placeholder(arg, arg.required) }
+    if takes_value(arg) { "--${arg.name} <${arg.value}>" } else { "--${arg.name}" }
+}
+
+/// `label` with the literal part in bold, for a usage line.
+priv fn styled_label(arg: Arg, required: bool) -> str {
+    if arg.positional { return placeholder(arg, required) }
+    let name = bold("--${arg.name}")
+    if takes_value(arg) { "$name <${arg.value}>" } else { name }
+}
+
+/// A usage line with its title. `used` names the arguments to spell out; without any, the line shows
+/// what the command takes in general.
+priv fn usage(cmd: Command, used: Vec<str>) -> str { "${heading("Usage")} ${usage_line(cmd, used)}" }
+
+priv fn usage_line(cmd: Command, used: Vec<str>) -> str {
+    let words: Vec<str> = [bold(cmd.path)]
+    if used.is_empty() && cmd.args.any({ arg => !arg.positional && !is_builtin(arg) }) { words.push("[OPTIONS]") }
+
+    let grouped = used.contains(ALL_ARGS)
+    let named: Vec<str> = []
+    for arg in cmd.args {
+        if arg.required { named.push(arg.name.clone()) }
+    }
+    for name in used { named.push(name.clone()) }
+
+    for name in named {
+        for arg in cmd.args {
+            if arg.name != name || arg.positional || (grouped && in_group(arg)) { continue }
+            let word = styled_label(arg, true)
+            if !words.contains(word) { words.push(word) }
+        }
+    }
+    if grouped {
+        let members: Vec<str> = []
+        for arg in cmd.args {
+            if in_group(arg) { members.push(if arg.positional { arg.value.clone() } else { label(arg) }) }
+        }
+        words.push("<${std.text.join(members, "|")}>")
+    } else {
+        for arg in cmd.args {
+            if arg.positional { words.push(placeholder(arg, named.contains(arg.name))) }
+        }
+    }
+    if cmd.needs_subcommand { words.push("<COMMAND>") }
+    std.text.join(words, " ")
+}
+
+/// Whether `ALL_ARGS` stands for `arg` too.
+priv fn in_group(arg: Arg) -> bool { !is_builtin(arg) && !arg.inherited }
+
+priv fn version_name(cmd: Command) -> str { "${cmd.path.replace(" ", "-")} $VERSION" }
+
+priv const ENVIRONMENT: [(str, str); 6] = [
+    ("_ZO_DATA_DIR", "Path for zoxide data files"),
+    ("_ZO_ECHO", "Print the matched directory before navigating to it when set to 1"),
+    ("_ZO_EXCLUDE_DIRS", "List of directory globs to be excluded"),
+    ("_ZO_FZF_OPTS", "Custom flags to pass to fzf"),
+    ("_ZO_MAXAGE", "Maximum total age after which entries start getting deleted"),
+    ("_ZO_RESOLVE_SYMLINKS", "Resolve symlinks when storing paths"),
+]
+
+priv fn help(cmd: Command) -> str {
+    if !cmd.banner {
+        let about = if cmd.about.is_empty() { "" } else { "${cmd.about}\n\n" }
+        return "$about${usage(cmd, [])}\n\n${argument_lists(cmd)}\n"
+    }
+    let out = "\u{1b}[1m\u{1b}[4m${version_name(cmd)}\u{1b}[22m\u{1b}[24m\n"
+    out.push("Ajeet D'Souza <98ajeet@gmail.com>\nhttps://github.com/ajeetdsouza/zoxide\n\n")
+    out.push("${cmd.about}\n\n${heading("Usage")}\n  ${usage_line(cmd, [])}\n\n${argument_lists(cmd)}\n\n")
+    out.push("\u{1b}[1m\u{1b}[4mEnvironment variables:\u{1b}[22m\u{1b}[24m\n")
+    for (name, about) in ENVIRONMENT {
+        out.push("  \u{1b}[1m$name\u{1b}[22m${spaces(20 - name.len())}  $about\n")
+    }
+    out
+}
+
+/// The subcommands, positional arguments and options, each under a heading.
+priv fn argument_lists(cmd: Command) -> str {
+    let commands: Vec<Row> = []
+    for sub in cmd.subcommands {
+        if !sub.hidden { commands.push(Row { width: name_of(sub).len(), label: bold(name_of(sub)), about: sub.about.clone() }) }
+    }
+    let positionals: Vec<Row> = []
+    let options: Vec<Row> = []
+    for arg in cmd.args {
+        if arg.positional {
+            positionals.push(Row { width: label(arg).len(), label: label(arg), about: about_arg(arg) })
+        } else {
+            let short = if arg.short.is_empty() { "    " } else { "${bold("-${arg.short}")}, " }
+            options.push(Row { width: 4 + label(arg).len(), label: "$short${styled_label(arg, true)}", about: about_arg(arg) })
+        }
+    }
+    let out: Vec<str> = []
+    if !commands.is_empty() { out.push(section("Commands", commands)) }
+    if !positionals.is_empty() { out.push(section("Arguments", positionals)) }
+    out.push(section("Options", options))
+    std.text.join(out, "\n\n")
+}
+
+priv struct Row {
+    label: str
+    /// How wide the label is without its colours.
+    width: u64
+    about: str
+}
+
+priv fn section(title: str, rows: Vec<Row>) -> str {
+    let widest: u64 = 0
+    for row in rows { widest = std.num.max(widest, row.width) }
+    let lines: Vec<str> = [heading(title)]
+    for row in rows { lines.push("  ${row.label}${spaces(widest - row.width)}  ${row.about}") }
+    std.text.join(lines, "\n")
+}
+
+priv fn about_arg(arg: Arg) -> str {
+    let parts: Vec<str> = []
+    if !arg.help.is_empty() { parts.push(arg.help.clone()) }
+    if !arg.default.is_empty() { parts.push("[default: ${arg.default}]") }
+    if !arg.choices.is_empty() { parts.push("[possible values: ${std.text.join(arg.choices, ", ")}]") }
+    std.text.join(parts, " ")
+}
+
+priv fn spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(" ") }
+    out
+}

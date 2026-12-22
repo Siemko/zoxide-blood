@@ -1,0 +1,66 @@
+/// Guessing what the user meant to type.
+namespace zoxide_cli
+
+/// How alike two words must be for one to be offered for the other.
+priv const SIMILAR: f64 = 0.7
+
+/// The words of `candidates` that look like `typed`, the best one last.
+priv fn similar(typed: str, candidates: Vec<str>) -> Vec<str> {
+    let scores: Vec<f64> = []
+    let out: Vec<str> = []
+    for word in candidates {
+        let score = jaro(typed, word)
+        if score <= SIMILAR { continue }
+        let at = scores.len()
+        while at > 0 && scores[at - 1] > score { at -= 1 }
+        let _ = try scores.insert(at, score)
+        let _ = try out.insert(at, word.clone())
+    }
+    out
+}
+
+/// The Jaro similarity of two words, from 0 to 1.
+priv fn jaro(a: str, b: str) -> f64 {
+    let left = scalars(a)
+    let right = scalars(b)
+    if left.is_empty() && right.is_empty() { return 1.0 }
+    if left.is_empty() || right.is_empty() { return 0.0 }
+
+    let half = std.num.max(left.len(), right.len()) / 2
+    let reach = if half > 0 { half - 1 } else { 0 }
+    let left_used: Vec<bool> = Vec.filled(left.len(), false)
+    let right_used: Vec<bool> = Vec.filled(right.len(), false)
+    let matches: u64 = 0
+    for i in 0..left.len() {
+        let from = if i > reach { i - reach } else { 0 }
+        for j in from..std.num.max(from, std.num.min(right.len(), i + reach + 1)) {
+            if left[i] != right[j] || right_used[j] { continue }
+            left_used[i] = true
+            right_used[j] = true
+            matches += 1
+            break
+        }
+    }
+    if matches == 0 { return 0.0 }
+
+    let swapped: u64 = 0
+    let j: u64 = 0
+    for i in 0..left.len() {
+        if !left_used[i] { continue }
+        while !right_used[j] { j += 1 }
+        if left[i] != right[j] { swapped += 1 }
+        j += 1
+    }
+    let m = matches.to_f64()
+    (m / left.len().to_f64() + m / right.len().to_f64() + (matches - swapped / 2).to_f64() / m) / 3.0
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() {
+        out.push(s.scalar_at(at))
+        at += std.text.scalar_len(s.byte(at))
+    }
+    out
+}

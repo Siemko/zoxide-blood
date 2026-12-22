@@ -1,0 +1,180 @@
+/// Rust's `sort_unstable_by`, step for step.
+///
+/// Directories with equal scores come out of the sort in an order that decides which one a query
+/// picks, and every query writes that order back to the database. Agreeing with zoxide on ties
+/// means moving elements exactly as the Rust standard library does.
+namespace zoxide
+
+/// A sort key and the position its element had before the sort.
+@derive(Copy)
+priv struct Slot {
+    key: i64
+    at: u64
+}
+
+priv const INSERTION_SORT_MAX: u64 = 20
+/// Up to this length Rust sorts by presorting and merging, which is stable, so any stable sort agrees.
+priv const SMALL_SORT_MAX: u64 = 32
+priv const RECURSIVE_MEDIAN_MIN: u64 = 64
+
+/// Maps `x` to an integer that orders like `f64::total_cmp`.
+priv fn total_order_key(x: f64) -> i64 {
+    let bits = x.to_bits().to_i64()
+    bits ^ ((bits >> 63).to_u64() >> 1).to_i64()
+}
+
+/// Where each sorted position takes its element from.
+priv fn sorted_order(keys: Vec<i64>) -> Vec<u64> {
+    let v: Vec<Slot> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { v.push(Slot { key: keys[i], at: i }) }
+    sort_slots(mut v)
+    [slot.at for slot in v]
+}
+
+priv fn sort_slots(mut v: Vec<Slot>) {
+    let len = v.len()
+    if len < 2 { return }
+    if len <= INSERTION_SORT_MAX {
+        insertion_sort(mut v, 0, len)
+        return
+    }
+
+    let descending = v[1].key < v[0].key
+    let run: u64 = 2
+    while run < len && (v[run].key < v[run - 1].key) == descending { run += 1 }
+    if run == len {
+        if descending { v.reverse() }
+        return
+    }
+    quicksort(mut v, 0, len, .None, 2 * log2(len))
+}
+
+priv fn log2(n: u64) -> u64 {
+    let bits: u64 = 0
+    let rest = n >> 1
+    while rest > 0 {
+        bits += 1
+        rest >>= 1
+    }
+    bits
+}
+
+priv fn insertion_sort(mut v: Vec<Slot>, from: u64, to: u64) {
+    for tail in (from + 1)..to {
+        let slot = v[tail]
+        let gap = tail
+        while gap > from && slot.key < v[gap - 1].key {
+            v[gap] = v[gap - 1]
+            gap -= 1
+        }
+        v[gap] = slot
+    }
+}
+
+priv fn swap(mut v: Vec<Slot>, a: u64, b: u64) {
+    let slot = v[a]
+    v[a] = v[b]
+    v[b] = slot
+}
+
+/// Sorts `v[from..to]`. `ancestor` is the key of the pivot just left of the range, if there is one.
+priv fn quicksort(mut v: Vec<Slot>, from: u64, to: u64, ancestor: Option<i64>, limit: u64) {
+    let start = from
+    let left_pivot = ancestor
+    let budget = limit
+    while to - start > SMALL_SORT_MAX {
+        if budget == 0 {
+            heapsort(mut v, start, to)
+            return
+        }
+        budget -= 1
+
+        let pivot = choose_pivot(v, start, to - start)
+        if left_pivot is .Some(key) && !(key < v[pivot].key) {
+            // Nothing here is below the ancestor, so everything equal to it is already in place.
+            start += partition(mut v, start, to, pivot, true) + 1
+            left_pivot = .None
+            continue
+        }
+        let middle = start + partition(mut v, start, to, pivot, false)
+        quicksort(mut v, start, middle, left_pivot, budget)
+        left_pivot = .Some(v[middle].key)
+        start = middle + 1
+    }
+    insertion_sort(mut v, start, to)
+}
+
+/// Moves what belongs left of the pivot to the front of `v[from..to]`, then the pivot after it, and
+/// returns how many that is. `or_equal` keeps elements equal to the pivot on the left too.
+priv fn partition(mut v: Vec<Slot>, from: u64, to: u64, pivot_at: u64, or_equal: bool) -> u64 {
+    swap(mut v, from, pivot_at)
+    let pivot = v[from].key
+    let base = from + 1
+    let less: u64 = 0
+    // The first element is held out, which leaves a gap that each step refills.
+    let held = v[base]
+    let gap = base
+    for right in (base + 1)..to {
+        let slot = v[right]
+        v[gap] = v[base + less]
+        v[base + less] = slot
+        gap = right
+        if slot.key < pivot || (or_equal && slot.key == pivot) { less += 1 }
+    }
+    v[gap] = v[base + less]
+    v[base + less] = held
+    if held.key < pivot || (or_equal && held.key == pivot) { less += 1 }
+
+    swap(mut v, from, from + less)
+    less
+}
+
+priv fn choose_pivot(v: Vec<Slot>, from: u64, len: u64) -> u64 {
+    let eighth = len / 8
+    let b = from + eighth * 4
+    let c = from + eighth * 7
+    if len < RECURSIVE_MEDIAN_MIN { median3(v, from, b, c) } else { median3_rec(v, from, b, c, eighth) }
+}
+
+priv fn median3_rec(v: Vec<Slot>, a: u64, b: u64, c: u64, n: u64) -> u64 {
+    if n * 8 < RECURSIVE_MEDIAN_MIN { return median3(v, a, b, c) }
+    let eighth = n / 8
+    median3(
+        v,
+        median3_rec(v, a, a + eighth * 4, a + eighth * 7, eighth),
+        median3_rec(v, b, b + eighth * 4, b + eighth * 7, eighth),
+        median3_rec(v, c, c + eighth * 4, c + eighth * 7, eighth),
+    )
+}
+
+priv fn median3(v: Vec<Slot>, a: u64, b: u64, c: u64) -> u64 {
+    let x = v[a].key < v[b].key
+    let y = v[a].key < v[c].key
+    if x != y { return a }
+    let z = v[b].key < v[c].key
+    if z != x { c } else { b }
+}
+
+priv fn heapsort(mut v: Vec<Slot>, from: u64, to: u64) {
+    let len = to - from
+    let i = len + len / 2
+    while i > 0 {
+        i -= 1
+        let node: u64 = 0
+        let end = len
+        if i >= len {
+            node = i - len
+        } else {
+            swap(mut v, from, from + i)
+            end = i
+        }
+        loop {
+            let child = 2 * node + 1
+            if child >= end { break }
+            if child + 1 < end && v[from + child].key < v[from + child + 1].key { child += 1 }
+            if !(v[from + node].key < v[from + child].key) { break }
+            swap(mut v, from + node, from + child)
+            node = child
+        }
+    }
+}

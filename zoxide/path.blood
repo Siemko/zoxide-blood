@@ -1,0 +1,186 @@
+/// Lexical paths and the files behind them.
+namespace zoxide
+
+priv const TEMP_ATTEMPTS: u64 = 5
+priv const TEMP_CHARS: u64 = 12
+priv const ALPHANUMERIC: [u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+/// Where one part of a path starts and ends.
+@derive(Copy)
+priv struct Part {
+    from: u64
+    to: u64
+}
+
+/// The parts of `path`: `/` when it is absolute, then its names and `..`s. Repeated slashes and
+/// `.` go away, except for a leading `.`.
+priv fn components(path: [u8]) -> Vec<Part> {
+    let out: Vec<Part> = []
+    if path.len() > 0 && path[0] == '/' { out.push(Part { from: 0, to: 1 }) }
+    let at: u64 = 0
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        if end > at && (at == 0 || !path[at..end].eq(b".")) { out.push(Part { from: at, to: end }) }
+        at = end + 1
+    }
+    out
+}
+
+/// Whether `path` is `base` or lies under it, comparing whole names.
+priv fn starts_with_path(path: [u8], base: [u8]) -> bool {
+    let names = components(path)
+    let wanted = components(base)
+    if wanted.len() > names.len() { return false }
+    for i in 0..wanted.len() {
+        if !path[names[i].from..names[i].to].eq(base[wanted[i].from..wanted[i].to]) { return false }
+    }
+    true
+}
+
+/// The absolute version of `path`, without following symlinks.
+pub fn resolve_path(path: [u8]) -> std.path.OsPath needs { PathSys } fails { Error } {
+    let full = if path.len() > 0 && path[0] == '/' {
+        std.path.OsPath.from_bytes(path)
+    } else {
+        let base = try { working_dir()? } catch {
+            std.os.Errno { code } => fail Error.os(code).context("could not get current directory"),
+        }
+        base.join(path)
+    }
+    let bytes = full.view_of()
+    let kept: Vec<Part> = []
+    for part in components(bytes) {
+        let name: [u8] = bytes[part.from..part.to]
+        if name.eq(b"/") { continue }
+        if name.eq(b"..") { let _ = kept.try_pop() } else { kept.push(part) }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(full.len())
+    for part in kept {
+        out.push_byte('/')
+        out.push_bytes(bytes[part.from..part.to])
+    }
+    if out.is_empty() { out.push_byte('/') }
+    std.path.OsPath.from_owned_bytes(move out)
+}
+
+/// The absolute version of `path` with every symlink followed.
+pub fn canonicalize(path: [u8]) -> std.path.OsPath needs { PathSys } fails { Error } {
+    try { real_path(path)? } catch {
+        std.os.Errno { code } => fail Error.os(code).context("could not resolve path: ${std.text.from_utf8_lossy(path)}"),
+    }
+}
+
+/// `path` as text, which the database needs.
+pub fn path_to_str(path: std.path.OsPath) -> str fails { Error } {
+    try { path.to_str()? } catch {
+        std.Malformed { .. } => fail Error.new("invalid unicode in path: ${path.to_str_lossy()}"),
+    }
+}
+
+/// Creates `path` and whatever directories above it are missing.
+priv fn create_dir_all(path: [u8]) needs { std.os.Libc, PathSys } fails { std.os.Errno } {
+    if path.len() == 0 { return }
+    try { std.os.mkdir_bytes(path, 0o777)? } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => {
+            let above = parent(path)
+            if above.len() == path.len() { fail std.os.Errno { code } }
+            create_dir_all(above)?
+            make_dir(path)?
+        },
+        std.os.Errno { code } => { if !is_dir(path, true) { fail std.os.Errno { code } } },
+    }
+}
+
+priv fn make_dir(path: [u8]) needs { std.os.Libc, PathSys } fails { std.os.Errno } {
+    try { std.os.mkdir_bytes(path, 0o777)? } catch {
+        std.os.Errno { code } => { if !is_dir(path, true) { fail std.os.Errno { code } } },
+    }
+}
+
+/// `path` without its last name.
+priv fn parent(path: [u8]) -> [u8] from { path } {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    while end > 0 && path[end - 1] != '/' { end -= 1 }
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    path[0..end]
+}
+
+/// The contents of `path`, or `.None` when there is no such file.
+priv fn read_file(path: std.path.OsPath) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    try { std.os.read_file_bytes(path.view_of(), mut out)? } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        _ => ?,
+    }
+    .Some(out)
+}
+
+priv struct TempFile {
+    fd: std.os.Fd
+    path: std.path.OsPath
+}
+
+/// Replaces the contents of `path` in one step: readers see the old file or the new one.
+priv fn write_file(path: std.path.OsPath, contents: [u8]) needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } {
+    let (fd, temp) = create_temp(parent(path.view_of()))?
+    try { fill_and_rename(move fd, temp, path, contents)? } catch {
+        e => {
+            std.os.unlink_bytes_quiet(temp.view_of())
+            fail e
+        },
+    }
+}
+
+priv fn fill_and_rename(move fd: std.os.Fd, temp: std.path.OsPath, path: std.path.OsPath, contents: [u8]) needs { std.os.Libc, PathSys } fails { Error } {
+    defer std.os.close_quiet(move fd)
+    try { std.os.write_all(fd, contents)? } catch {
+        std.os.Errno { code } => fail Error.os(code).context("could not write to file: ${temp.to_str_lossy()}"),
+    }
+    keep_owner_and_mode(fd, path)
+    try { std.os.sync_as(fd, .Stable)? } catch {
+        std.os.Errno { code } => fail Error.os(code).context("could not sync writes to file: ${temp.to_str_lossy()}"),
+    }
+    try { std.os.rename_bytes(temp.view_of(), path.view_of())? } catch {
+        std.os.Errno { code } =>
+            fail Error.os(code).context("could not rename file: ${temp.to_str_lossy()} -> ${path.to_str_lossy()}"),
+    }
+}
+
+/// Gives `fd` the owner and permissions of the file it is about to replace, as far as allowed.
+priv fn keep_owner_and_mode(fd: std.os.Fd, path: std.path.OsPath) needs { std.os.Libc, PathSys } {
+    let raw = fd.borrow().raw_fd()
+    try {
+        let st = std.os.stat_bytes(path.view_of())?
+        change_owner(raw, std.sys.stat_uid(st), std.sys.stat_gid(st))
+        std.os.fchmod(raw, std.sys.stat_mode(st).to_u32() & 0o7777)?
+    } catch {
+        std.os.Errno { .. } => {},
+    }
+}
+
+/// Creates a file with a random name in `dir`.
+priv fn create_temp(dir: [u8]) -> (std.os.Fd, std.path.OsPath) needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } {
+    let attempts: u64 = 0
+    loop {
+        attempts += 1
+        let path = std.path.OsPath.from_bytes(dir).join_str(temp_name()?)
+        try {
+            let fd = std.os.open_bytes(path.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o666)?
+            return (move fd, move path)
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EEXIST || attempts == TEMP_ATTEMPTS {
+                    fail Error.os(code).context("could not create file: ${path.to_str_lossy()}")
+                }
+            },
+        }
+    }
+}
+
+priv fn temp_name() -> str needs { std.sys.Random, PathSys } fails { Error } {
+    let name = "tmp_"
+    let random = try { std.sys.Random.bytes(TEMP_CHARS)? } catch { std.os.Errno { code } => fail Error.os(code) }
+    for b in random { name.push_byte(ALPHANUMERIC[b.to_u64() % 62]) }
+    name
+}

@@ -1,0 +1,205 @@
+/// The commands and their arguments: what the parser accepts and the help shows.
+namespace zoxide_cli
+
+/// What an argument takes and does.
+@derive(Copy, Eq)
+priv enum Kind {
+    Flag
+    Help
+    Version
+    /// Any text, even none.
+    Text
+    /// Any bytes, but not none.
+    Path
+    Float
+    /// One of `choices`.
+    Choice
+}
+
+/// An option such as `--score <SCORE>`, or a positional argument when `positional` is set.
+priv struct Arg {
+    /// The long name of an option, or what the program calls a positional argument.
+    name: str
+    kind: Kind
+    /// What the help calls its value.
+    value: str = ""
+    help: str = ""
+    short: str = ""
+    /// Another long name, which the help leaves out.
+    alias: str = ""
+    positional: bool = false
+    many: bool = false
+    required: bool = false
+    choices: Vec<str> = []
+    /// A choice that the help leaves out.
+    hidden_choice: str = ""
+    default: str = ""
+    conflicts: str = ""
+    /// Comes from the parent command.
+    inherited: bool = false
+}
+
+priv struct Command {
+    /// The name with everything in front of it, as `zoxide import z`.
+    path: str
+    about: str = ""
+    args: Vec<Arg>
+    subcommands: Vec<Command> = []
+    needs_subcommand: bool = false
+    hidden: bool = false
+    /// The help names the author and lists the environment variables.
+    banner: bool = true
+}
+
+/// The last word of the path, which is what the user types.
+priv fn name_of(cmd: Command) -> str {
+    let at = cmd.path.len()
+    while at > 0 && cmd.path.byte(at - 1) != ' ' { at -= 1 }
+    cmd.path[at..].clone()
+}
+
+priv fn takes_value(arg: Arg) -> bool { !(arg.kind is .Flag | .Help | .Version) }
+
+priv fn is_builtin(arg: Arg) -> bool { arg.kind is .Help | .Version }
+
+/// `args` with the two that every command has.
+priv fn with_builtins(move args: Vec<Arg>) -> Vec<Arg> {
+    args.push(Arg { name: "help", kind: .Help, help: "Print help", short: "h" })
+    args.push(Arg { name: "version", kind: .Version, help: "Print version", short: "V" })
+    args
+}
+
+priv fn zoxide_command() -> Command {
+    Command {
+        path: "zoxide",
+        about: "A smarter cd command for your terminal",
+        args: with_builtins([]),
+        subcommands: [add_command(), edit_command(), import_command(), init_command(), query_command(), remove_command()],
+        needs_subcommand: true,
+    }
+}
+
+priv fn add_command() -> Command {
+    Command {
+        path: "zoxide add",
+        about: "Add a new directory or increment its rank",
+        args: with_builtins([
+            Arg { name: "paths", kind: .Path, value: "PATHS", positional: true, many: true, required: true },
+            Arg {
+                name: "score",
+                kind: .Float,
+                value: "SCORE",
+                help: "The rank to increment the entry if it exists or initialize it with if it doesn't",
+                short: "s",
+            },
+        ]),
+    }
+}
+
+/// The subcommands are for the key bindings of the interactive editor.
+priv fn edit_command() -> Command {
+    Command {
+        path: "zoxide edit",
+        about: "Edit the database",
+        args: with_builtins([]),
+        subcommands: [
+            edit_action("decrement", true),
+            edit_action("delete", true),
+            edit_action("increment", true),
+            edit_action("reload", false),
+        ],
+    }
+}
+
+priv fn edit_action(name: str, takes_path: bool) -> Command {
+    let args: Vec<Arg> = []
+    if takes_path { args.push(Arg { name: "path", kind: .Text, value: "PATH", positional: true, required: true }) }
+    Command { path: "zoxide edit $name", args: with_builtins(move args), hidden: true, banner: false }
+}
+
+priv const IMPORT_SOURCES: [str; 6] = ["atuin", "autojump", "fasd", "z", "z.lua", "zsh-z"]
+
+priv fn merge_arg(inherited: bool) -> Arg {
+    Arg { name: "merge", kind: .Flag, help: "Merge into existing database", inherited }
+}
+
+priv fn import_command() -> Command {
+    Command {
+        path: "zoxide import",
+        about: "Import entries from another application",
+        args: with_builtins([merge_arg(false)]),
+        subcommands: [
+            Command {
+                path: "zoxide import $source",
+                about: "Import from $source",
+                args: with_builtins([merge_arg(true)]),
+                banner: false,
+            }
+            for source in IMPORT_SOURCES
+        ],
+        needs_subcommand: true,
+    }
+}
+
+priv fn init_command() -> Command {
+    Command {
+        path: "zoxide init",
+        about: "Generate shell configuration",
+        args: with_builtins([
+            Arg {
+                name: "shell",
+                kind: .Choice,
+                value: "SHELL",
+                positional: true,
+                required: true,
+                choices: ["bash", "elvish", "fish", "nushell", "posix", "powershell", "tcsh", "xonsh", "zsh"],
+                hidden_choice: "ksh",
+            },
+            Arg {
+                name: "no-cmd",
+                kind: .Flag,
+                help: "Prevents zoxide from defining the `z` and `zi` commands",
+                alias: "no-aliases",
+            },
+            Arg {
+                name: "cmd",
+                kind: .Text,
+                value: "CMD",
+                help: "Changes the prefix of the `z` and `zi` commands",
+                default: "z",
+            },
+            Arg {
+                name: "hook",
+                kind: .Choice,
+                value: "HOOK",
+                help: "Changes how often zoxide increments a directory's score",
+                choices: ["none", "prompt", "pwd"],
+                default: "pwd",
+            },
+        ]),
+    }
+}
+
+priv fn query_command() -> Command {
+    Command {
+        path: "zoxide query",
+        about: "Search for a directory in the database",
+        args: with_builtins([
+            Arg { name: "keywords", kind: .Text, value: "KEYWORDS", positional: true, many: true },
+            Arg { name: "all", kind: .Flag, help: "Show unavailable directories", short: "a" },
+            Arg { name: "interactive", kind: .Flag, help: "Use interactive selection", short: "i", conflicts: "list" },
+            Arg { name: "list", kind: .Flag, help: "List all matching directories", short: "l", conflicts: "interactive" },
+            Arg { name: "score", kind: .Flag, help: "Print score with results", short: "s" },
+            Arg { name: "exclude", kind: .Text, value: "path", help: "Exclude the current directory" },
+            Arg { name: "base-dir", kind: .Text, value: "path", help: "Only search within this directory" },
+        ]),
+    }
+}
+
+priv fn remove_command() -> Command {
+    Command {
+        path: "zoxide remove",
+        about: "Remove a directory from the database",
+        args: with_builtins([Arg { name: "paths", kind: .Text, value: "PATHS", positional: true, many: true }]),
+    }
+}

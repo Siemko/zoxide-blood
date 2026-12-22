@@ -1,0 +1,35 @@
+/// What Rust's `str::to_lowercase` does, which decides what a keyword matches.
+namespace zoxide
+
+/// The count and the checksum come from Unicode 18's `UnicodeData.txt`.
+test "to_lowercase follows Unicode 18" {
+    let changed: u64 = 0
+    let checksum: u64 = 0
+    for c in 1..0x110000 {
+        if c >= 0xD800 && c < 0xE000 { continue }
+        let text = "é"
+        std.text.push_scalar(mut text, c.to_u32())
+        let lower = to_lowercase(text)
+        if lower == text { continue }
+        changed += 1
+        let bytes: u64 = 0
+        for i in 2..lower.len() { bytes = bytes * 256 + lower.byte(i).to_u64() }
+        checksum = (checksum + c * bytes) % 1_000_000_007
+    }
+    assert changed == 1508
+    assert checksum == 764215625
+}
+
+test "a sigma that ends a word" {
+    assert to_lowercase("ΟΔΟΣ") == "οδος"
+    assert to_lowercase("ΟΔΟΣ/ΣΑΣ x") == "οδος/σας x"
+    assert to_lowercase("Σ") == "σ"
+    // An apostrophe neither is a letter nor ends the word.
+    assert to_lowercase("ΑΣ'Α") == "ασ'α"
+    assert to_lowercase("ΑΣ'") == "ας'"
+    // These have no uppercase or lowercase form, but count as letters.
+    assert to_lowercase("ªΣ") == "ªς"
+    assert to_lowercase("ΑΣß") == "ασß"
+    // Unassigned.
+    assert to_lowercase("ΑΣ\u{378}Α") == "ας\u{378}α"
+}

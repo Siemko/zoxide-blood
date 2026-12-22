@@ -1,0 +1,147 @@
+/// The patterns of `_ZO_EXCLUDE_DIRS`, with the rules of Rust's `glob` crate.
+namespace zoxide
+
+@derive(Copy, Eq)
+priv struct CharRange {
+    low: u32
+    high: u32
+}
+
+@derive(Eq)
+priv enum Token {
+    Char { c: u32 }
+    AnyChar
+    AnySequence
+    AnyRecursiveSequence
+    Within { ranges: Vec<CharRange>, negated: bool }
+}
+
+/// A compiled glob. `*` also matches slashes, and a leading dot is nothing special.
+pub struct Pattern {
+    priv tokens: Vec<Token>
+}
+
+priv enum Match {
+    Yes
+    No
+    /// The text ran out, so trying a later start can't help.
+    OutOfText
+}
+
+priv const WILDCARDS: str = "wildcards are either regular `*` or recursive `**`"
+priv const RECURSIVE_WILDCARDS: str = "recursive wildcards must form a single path component"
+priv const INVALID_RANGE: str = "invalid range pattern"
+
+priv fn pattern_error(at: u64, message: str) -> Error {
+    Error.new("Pattern syntax error near position $at: $message")
+}
+
+/// Compiles `text`, or fails naming the character position that is wrong.
+pub fn Pattern.new(text: str) -> Pattern fails { Error } {
+    let chars = chars_of(text)
+    let tokens: Vec<Token> = []
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == '?' {
+            tokens.push(.AnyChar)
+            i += 1
+        } else if c == '*' {
+            let start = i
+            while i < chars.len() && chars[i] == '*' { i += 1 }
+            let count = i - start
+            if count > 2 { fail pattern_error(start + 2, WILDCARDS) }
+            if count == 1 {
+                tokens.push(.AnySequence)
+                continue
+            }
+            if start > 0 && chars[start - 1] != '/' { fail pattern_error(start - 1, RECURSIVE_WILDCARDS) }
+            if i < chars.len() {
+                if chars[i] != '/' { fail pattern_error(i, RECURSIVE_WILDCARDS) }
+                i += 1
+            }
+            if !(tokens.len() > 1 && tokens[tokens.len() - 1] is .AnyRecursiveSequence) {
+                tokens.push(.AnyRecursiveSequence)
+            }
+        } else if c == '[' {
+            let negated = i + 1 < chars.len() && chars[i + 1] == '!'
+            let first = if negated { i + 2 } else { i + 1 }
+            // The first character is part of the set even when it is `]`.
+            let close = first + 1
+            while close < chars.len() && chars[close] != ']' { close += 1 }
+            if close >= chars.len() { fail pattern_error(i, INVALID_RANGE) }
+            tokens.push(.Within { ranges: char_ranges(chars, first, close), negated })
+            i = close + 1
+        } else {
+            tokens.push(.Char(c))
+            i += 1
+        }
+    }
+    Pattern { tokens }
+}
+
+/// A pattern that matches `text` and nothing else.
+pub fn Pattern.escape(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '?' || c == '*' || c == '[' || c == ']' {
+            out.push("[")
+            out.push(text[i..i + 1])
+            out.push("]")
+        }
+        else { out.push_byte(c) }
+    }
+    out
+}
+
+pub fn Pattern.matches(p: Pattern, text: str) -> bool {
+    matches_from(p.tokens, 0, chars_of(text), 0) is .Yes
+}
+
+priv fn char_ranges(chars: Vec<u32>, from: u64, to: u64) -> Vec<CharRange> {
+    let out: Vec<CharRange> = []
+    let i = from
+    while i < to {
+        if i + 3 <= to && chars[i + 1] == '-' {
+            out.push(CharRange { low: chars[i], high: chars[i + 2] })
+            i += 3
+        } else {
+            out.push(CharRange { low: chars[i], high: chars[i] })
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn matches_from(tokens: Vec<Token>, first: u64, text: Vec<u32>, start: u64) -> Match {
+    let at = start
+    for t in first..tokens.len() {
+        let hit = match tokens[t] {
+            .AnySequence => return matches_after(tokens, t, text, at, false),
+            .AnyRecursiveSequence => return matches_after(tokens, t, text, at, true),
+            _ if at == text.len() => return .OutOfText,
+            .Char(c) => text[at] == c,
+            .AnyChar => true,
+            .Within { ranges, negated } => {
+                let c = text[at]
+                ranges.any({ r => c >= r.low && c <= r.high }) != negated
+            },
+        }
+        if !hit { return .No }
+        at += 1
+    }
+    if at == text.len() { .Yes } else { .No }
+}
+
+/// Tries the rest of the tokens after a wildcard at `t`, from every place it could end. A recursive
+/// one ends only after a slash.
+priv fn matches_after(tokens: Vec<Token>, t: u64, text: Vec<u32>, start: u64, recursive: bool) -> Match {
+    for at in start..text.len() + 1 {
+        if recursive && at > start && text[at - 1] != '/' { continue }
+        let found = matches_from(tokens, t + 1, text, at)
+        if !(found is .No) { return found }
+    }
+    // Rust falls through to the next token here, with the text used up.
+    matches_from(tokens, t + 1, text, text.len())
+}

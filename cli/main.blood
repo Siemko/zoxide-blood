@@ -1,0 +1,181 @@
+/// The `zoxide` program: reads the command line, asks the library and prints.
+namespace zoxide_cli
+
+/// Ends the program with `code` and without a word.
+priv struct Silent {
+    code: u8
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.os.Libc, zoxide.PathSys } {
+        let code = run_program()
+        if code != 0 { std.sys.Process.exit(code) }
+    }
+}
+
+priv fn run_program() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, zoxide.PathSys } {
+    // A closed pipe ends the program quietly.
+    std.sys.Process.ignore_sigpipe()
+    try {
+        run(parse(zoxide_command(), std.os.args_bytes(), 0)?)?
+        0
+    } catch {
+        Stop { code, text } => {
+            let fd: i32 = if code == 0 { 1 } else { 2 }
+            if wants_color(fd) { write_quietly(fd, text) } else { write_quietly(fd, plain(text)) }
+            code
+        },
+        Silent { code } => code,
+        zoxide.Error { chain } => {
+            write_quietly(2, "zoxide: ${(zoxide.Error { chain }).report()}\n")
+            1
+        },
+    }
+}
+
+/// Writes what can't be helped if it fails.
+priv fn write_quietly(fd: i32, bytes: [u8]) needs { std.os.Libc } {
+    try { std.os.write_raw_all(fd, bytes)? } catch { std.os.Errno { .. } => {} }
+}
+
+priv fn print(bytes: [u8], device: str) needs { std.os.Libc, zoxide.PathSys } fails { zoxide.Error, Silent } {
+    try { std.os.write_raw_all(1, bytes)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EPIPE { fail Silent { code: 0 } }
+            if code != std.os.EBADF { fail zoxide.Error.os(code).context("could not write to $device") }
+        },
+    }
+}
+
+priv fn print_notes(notes: Vec<str>) needs { std.os.Libc } {
+    for note in notes { write_quietly(2, "$note\n") }
+}
+
+/// Seconds since 1970.
+priv fn current_time() -> u64 needs { std.sys.Clock } fails { zoxide.Error } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail zoxide.Error.new("second time provided was later than self").context("system clock set to invalid time") }
+    ns.to_u64() / 1_000_000_000
+}
+
+priv fn open_database() -> zoxide.Database needs { std.os.Libc, std.sys.Env, std.sys.Random, zoxide.PathSys } fails { zoxide.Error } {
+    let notes: Vec<str> = []
+    defer print_notes(notes)
+    zoxide.Database.open(zoxide.Config.from_env()?, mut notes)?
+}
+
+priv fn run(m: Matches) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, zoxide.PathSys } fails { zoxide.Error, Silent } {
+    if m.command == "zoxide init" { return init(m)? }
+    if m.command == "zoxide add" { return add(m)? }
+    if m.command == "zoxide query" { return query(m)? }
+    if m.command == "zoxide remove" { return remove(m)? }
+    if m.command.starts_with("zoxide import ") { return import(m)? }
+    edit(m)?
+}
+
+priv fn init(m: Matches) needs { std.os.Libc, std.sys.Env, zoxide.PathSys } fails { zoxide.Error, Silent } {
+    let shell: zoxide.Shell = match m.text("shell") ?? "" {
+        "bash" => .Bash,
+        "elvish" => .Elvish,
+        "fish" => .Fish,
+        "nushell" => .Nushell,
+        "powershell" => .Powershell,
+        "tcsh" => .Tcsh,
+        "xonsh" => .Xonsh,
+        "zsh" => .Zsh,
+        _ => .Posix,
+    }
+    let hook: zoxide.Hook = match m.text("hook") ?? "" {
+        "none" => .None,
+        "prompt" => .Prompt,
+        _ => .Pwd,
+    }
+    let script = zoxide.init_script(shell, zoxide.InitOptions {
+        cmd: if m.has("no-cmd") { .None } else { .Some(m.text("cmd") ?? "z") },
+        hook,
+        echo: zoxide.echo(),
+        resolve_symlinks: zoxide.resolve_symlinks(),
+    })
+    script.push("\n")
+    print(script, "stdout")?
+}
+
+priv fn add(m: Matches) needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Clock, zoxide.PathSys } fails { zoxide.Error } {
+    let max_age = zoxide.max_age()?
+    let now = current_time()?
+    let db = open_database()?
+    let by = match m.text("score") {
+        .Some(score) => zoxide.parse_float(score)?,
+        .None => 1.0,
+    }
+    for typed in m.all("paths") {
+        let path = if zoxide.resolve_symlinks() { zoxide.canonicalize(typed.view_of())? } else { zoxide.resolve_path(typed.view_of())? }
+        db.add_update(zoxide.path_to_str(path)?, by, now)?
+    }
+    if db.is_dirty() { db.age(max_age) }
+    db.save()?
+}
+
+priv fn remove(m: Matches) needs { std.os.Libc, std.sys.Env, std.sys.Random, zoxide.PathSys } fails { zoxide.Error } {
+    let db = open_database()?
+    for typed in m.texts("paths") {
+        if db.remove(typed) { continue }
+        let path = zoxide.path_to_str(zoxide.resolve_path(typed)?)?
+        if path == typed || !db.remove(path) { fail zoxide.Error.new("path not found in database: $typed") }
+    }
+    db.save()?
+}
+
+priv fn import(m: Matches) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, zoxide.PathSys } fails { zoxide.Error } {
+    let db = open_database()?
+    if !m.has("merge") && !db.dirs().is_empty() {
+        fail zoxide.Error.new("current database is not empty, specify --merge to continue anyway")
+    }
+    let source: zoxide.Source = match m.command {
+        "zoxide import atuin" => .Atuin,
+        "zoxide import autojump" => .Autojump,
+        "zoxide import fasd" => .Fasd,
+        "zoxide import z.lua" => .ZLua,
+        "zoxide import zsh-z" => .ZshZ,
+        _ => .Z,
+    }
+    let notes: Vec<str> = []
+    defer print_notes(notes)
+    db.import(source, mut notes)?
+    db.save()?
+}
+
+priv fn query(m: Matches) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, zoxide.PathSys } fails { zoxide.Error, Silent } {
+    let db = open_database()?
+    let now = current_time()?
+    let q = zoxide.Query.start(mut db, now, m.texts("keywords"))
+    if m.text("base-dir") is .Some(dir) { q.only_under(dir) }
+    if !m.has("all") { q.only_existing(!zoxide.resolve_symlinks()) }
+    let exclude = m.text("exclude")
+
+    if m.has("interactive") {
+        query_interactive(mut db, mut q, now, exclude, m.has("score"))?
+    } else if m.has("list") {
+        let out = std.bytes.Bytes.new()
+        while q.next(mut db) is .Some(dir) {
+            if is_path(exclude, dir.path) { continue }
+            out.push_str(if m.has("score") { dir.show_scored(now, " ") } else { dir.path.clone() })
+            out.push_byte('\n')
+        }
+        print(out.view_of(), "stdout")?
+    } else {
+        let found = q.next(mut db)
+        if found is .None { fail zoxide.Error.new("no match found") }
+        while found is .Some(dir) && is_path(exclude, dir.path) { found = q.next(mut db) }
+        let .Some(dir) = found else { fail zoxide.Error.new("you are already in the only match") }
+        print("${if m.has("score") { dir.show_scored(now, " ") } else { dir.path.clone() }}\n", "stdout")?
+    }
+    db.save()?
+}
+
+priv fn is_path(wanted: Option<str>, path: str) -> bool {
+    match wanted {
+        .Some(w) => w == path,
+        .None => false,
+    }
+}

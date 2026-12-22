@@ -1,0 +1,78 @@
+/// Finding directories by keyword.
+namespace zoxide
+
+/// How long a directory that doesn't exist stays in the database after its last visit.
+priv const KEEP_MISSING: u64 = 3 * MONTH
+
+/// What a query looks for and where it stands.
+pub struct Query {
+    priv now: u64
+    priv keywords: Vec<str>
+    priv exists: bool
+    priv follow_links: bool
+    priv base_dir: Option<str>
+    /// How many directories, from the end, are still to be looked at.
+    priv left: u64
+}
+
+/// Starts a query and sorts the database by score at `now`, in Unix seconds.
+pub fn Query.start(mut db: Database, now: u64, keywords: Vec<str>) -> Query {
+    db.sort_by_score(now)
+    Query {
+        now,
+        keywords: [to_lowercase(keyword) for keyword in keywords],
+        exists: false,
+        follow_links: true,
+        base_dir: .None,
+        left: db.entries.len(),
+    }
+}
+
+/// Leaves out directories that don't exist any more. Old ones among them also leave the database.
+/// A symlink to a directory counts as one only when `follow_links` is set.
+pub fn Query.only_existing(mut q: Query, follow_links: bool) {
+    q.exists = true
+    q.follow_links = follow_links
+}
+
+/// Keeps to `dir` and what lies below it.
+pub fn Query.only_under(mut q: Query, dir: str) { q.base_dir = .Some(dir.clone()) }
+
+/// The matching directory with the next lower score. Excluded directories met on the way leave the
+/// database.
+pub fn Query.next(mut q: Query, mut db: Database) -> Option<Dir> needs { std.os.Libc, PathSys } {
+    while q.left > 0 {
+        q.left -= 1
+        let i = q.left
+        let path: view str = db.entries[i].path
+        if !matches_keywords(path, q.keywords) { continue }
+        if q.base_dir is .Some(base) && !starts_with_path(path, base) { continue }
+        if is_excluded(db, path) {
+            drop_entry(mut db, i)
+            continue
+        }
+        if q.exists && !is_dir(path, q.follow_links) {
+            if q.now > KEEP_MISSING && db.entries[i].last_accessed < q.now - KEEP_MISSING { drop_entry(mut db, i) }
+            continue
+        }
+        return .Some(db.entries[i].clone())
+    }
+    .None
+}
+
+/// Whether the lowercase `keywords` appear in `path` in order, the last one in its last component.
+priv fn matches_keywords(path: str, keywords: Vec<str>) -> bool {
+    if keywords.is_empty() { return true }
+    let text = to_lowercase(path)
+    let end = text.len()
+    let i = keywords.len()
+    while i > 0 {
+        i -= 1
+        let keyword: view str = keywords[i]
+        let head: view str = text[..end]
+        let at = try { head.rfind(keyword)? } catch { NotFound { .. } => return false }
+        if i + 1 == keywords.len() && text[at + keyword.len()..].contains("/") { return false }
+        end = at
+    }
+    true
+}

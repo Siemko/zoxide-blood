@@ -1,0 +1,166 @@
+/// Bringing in directories from similar tools.
+namespace zoxide
+
+@derive(Copy, Eq)
+pub enum Source {
+    Atuin
+    Autojump
+    Fasd
+    Z
+    ZLua
+    ZshZ
+}
+
+/// Adds what `source` knows to `db`, merges duplicates and ages the result. Lines that can't be read
+/// are skipped, each leaving a message in `notes`.
+pub fn Database.import(mut db: Database, source: Source, mut notes: Vec<str>) needs { std.os.Libc, std.sys.Env, std.sys.Process, PathSys } fails { Error } {
+    match source {
+        .Atuin => import_atuin(mut db, mut notes)?,
+        .Autojump => {
+            let path = under_home(if std.os.target() is .MacOs { "Library/autojump/autojump.txt" } else { ".local/share/autojump/autojump.txt" })
+            if !(std.os.target() is .MacOs) && std.os.env_bytes("XDG_DATA_HOME") is .Some(xdg) {
+                path = .Some(std.path.OsPath.from_bytes(xdg.view_of()).join_str("autojump/autojump.txt"))
+            }
+            db.import_file(known(path)?, .Autojump, mut notes)?
+        },
+        .Fasd => db.import_file(path_from(["_FASD_DATA"], ".fasd")?, .Z, mut notes)?,
+        .Z => db.import_file(path_from(["_Z_DATA"], ".z")?, .Z, mut notes)?,
+        .ZshZ => db.import_file(path_from(["ZSHZ_DATA", "_Z_DATA"], ".z")?, .Z, mut notes)?,
+        .ZLua => db.import_z_lua(mut notes)?,
+    }
+    if db.dirty {
+        db.dedup()
+        db.age(max_age()?)
+    }
+}
+
+/// How a file lays out its lines.
+@derive(Copy, Eq)
+priv enum Layout {
+    /// `rank`, a tab, `path`
+    Autojump
+    /// `path|rank|last_accessed`
+    Z
+}
+
+priv fn known(path: Option<std.path.OsPath>) -> std.path.OsPath fails { Error } {
+    match path {
+        .Some(found) => found.clone(),
+        .None => fail Error.new("could not find home directory"),
+    }
+}
+
+/// The path in the first of `names` that is set, or `below` the home directory.
+priv fn path_from(names: Vec<str>, below: str) -> std.path.OsPath needs { std.sys.Env, PathSys } fails { Error } {
+    for name in names {
+        if env_path(name) is .Some(path) { return path.clone() }
+    }
+    known(under_home(below))?
+}
+
+priv fn cannot_read(path: std.path.OsPath, e: std.os.Errno) -> Error needs { PathSys } {
+    Error.os(e.code).context("could not read ${debug_quote(path.view_of())}")
+}
+
+priv fn Database.import_file(mut db: Database, path: std.path.OsPath, layout: Layout, mut notes: Vec<str>) needs { std.os.Libc, PathSys } fails { Error } {
+    let fd = try { open_file(path)? } catch { e => fail cannot_read(path, e) }
+    db.import_lines(move fd, path, layout, mut notes)
+}
+
+/// z.lua keeps its data somewhere else under Fish.
+priv fn Database.import_z_lua(mut db: Database, mut notes: Vec<str>) needs { std.os.Libc, std.sys.Env, PathSys } fails { Error } {
+    let path = match move env_path("_ZL_DATA") {
+        .Some(found) if !is_windows_path(found.view_of()) => found,
+        _ => known(under_home(".zlua"))?,
+    }
+    let missing = try {
+        db.import_lines(open_file(path)?, path, .Z, mut notes)
+        return
+    } catch {
+        e => e,
+    }
+    if missing.code != std.os.ENOENT { fail cannot_read(path, missing) }
+    let fish_path = match move env_path("XDG_DATA_HOME") {
+        .Some(xdg) => xdg.join_str("zlua/zlua.txt"),
+        .None => known(under_home(".local/share/zlua/zlua.txt"))?,
+    }
+    try { db.import_lines(open_file(fish_path)?, fish_path, .Z, mut notes) } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => fail cannot_read(path, missing),
+        e => fail cannot_read(fish_path, e),
+    }
+}
+
+/// Cygwin and MSYS can pass on a `C:\...` path that means nothing here.
+priv fn is_windows_path(path: [u8]) -> bool {
+    path.len() >= 3 && std.text.is_ascii_alpha(path[0]) && path[1] == ':' && (path[2] == '/' || path[2] == '\\')
+}
+
+priv fn open_file(path: std.path.OsPath) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.open_bytes(path.view_of(), std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+}
+
+priv fn Database.import_lines(mut db: Database, move fd: std.os.Fd, path: std.path.OsPath, layout: Layout, mut notes: Vec<str>) needs { std.os.Libc, PathSys } {
+    let bytes = std.bytes.Bytes.new()
+    let problem: Option<Error> = try {
+        while bytes.read_from_fd(fd, 65536)? > 0 {}
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(Error.os(code)),
+    }
+    std.os.close_quiet(move fd)
+
+    let location = path.to_str_lossy()
+    let all = bytes.view_of()
+    let number: u64 = 0
+    let at: u64 = 0
+    while at < all.len() {
+        number += 1
+        let end = std.bytes.find_byte(all, at, all.len(), '\n')
+        let line: [u8] = all[at..end]
+        at = end + 1
+        if line.len() > 0 && line[line.len() - 1] == '\r' { line = line[..line.len() - 1] }
+        if line.len() == 0 { continue }
+        try { import_dir(mut db, if layout is .Z { parse_z(line)? } else { parse_autojump(line)? }, mut notes) } catch {
+            e => notes.push("$location:$number: ${e.inline()}"),
+        }
+    }
+    if problem is .Some(e) { notes.push("$location:${number + 1}: ${e.inline()}") }
+}
+
+priv fn import_dir(mut db: Database, dir: Dir, mut notes: Vec<str>) {
+    if dir.path.starts_with("/") {
+        db.add_unchecked(dir.path, dir.rank, dir.last_accessed)
+    } else {
+        notes.push("skipping relative path: ${debug_quote(dir.path)}")
+    }
+}
+
+priv fn line_text(line: [u8]) -> str fails { Error } {
+    try { utf8(line)? } catch { e => fail e.clone().context("invalid utf-8") }
+}
+
+priv fn parse_autojump(line: [u8]) -> Dir needs { PathSys } fails { Error } {
+    let text = line_text(line)?
+    let tab = text.find_byte_in(0, text.len(), '\t')
+    if tab == text.len() { fail Error.new("invalid entry: $text") }
+    let raw: view str = text[..tab]
+    let rank = try { parse_float(raw)? } catch { e => fail e.clone().context("invalid rank: $raw") }
+    // autojump's ranks grow very differently, so only their order survives.
+    let scaled = 1.0 / (1.0 + exp(-rank))
+    Dir { path: text[tab + 1..].clone(), rank: scaled, last_accessed: 0 }
+}
+
+/// Splits from the right, since the path may contain `|`.
+priv fn parse_z(line: [u8]) -> Dir fails { Error } {
+    let text = line_text(line)?
+    try {
+        let time_at = text.rfind("|")?
+        let last_accessed = parse_uint(text[time_at + 1..], 0xFFFF_FFFF_FFFF_FFFF)?
+        let head: view str = text[..time_at]
+        let rank_at = head.rfind("|")?
+        Dir { path: text[..rank_at].clone(), rank: parse_float(head[rank_at + 1..])?, last_accessed }
+    } catch {
+        NotFound { .. } => fail Error.new("invalid entry: $text"),
+        Error { .. } => fail Error.new("invalid entry: $text"),
+    }
+}

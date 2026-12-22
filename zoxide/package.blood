@@ -1,0 +1,25 @@
+/// `zoxide`: the directory database behind the `zoxide` command, ported from ajeetdsouza/zoxide.
+/// It ranks directories by how often and how recently they were used, finds them by keyword,
+/// imports them from similar tools and writes the shell integration scripts.
+Package {
+    name: "zoxide"
+    version: "0.11.0"
+    caps: [.Env, .Process]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random]
+    ffi: Ffi {
+        symbols: [
+            "__xpg_strerror_r",
+            "exp",
+            "fchown",
+            "getcwd",
+            "getpwuid_r",
+            "getuid",
+            "lstat",
+            "realpath",
+            "realpath$$DARWIN_EXTSN",
+            "snprintf",
+            "strerror_r",
+            "toupper",
+        ]
+    }
+}

@@ -1,0 +1,156 @@
+/// The integration script for POSIX shells.
+namespace zoxide
+
+priv fn posix_script(opts: InitOptions) -> str {
+    let out = ""
+    out.push(r#"# shellcheck shell=sh
+
+# =============================================================================
+#
+# Utility functions for zoxide.
+#
+
+# pwd based on the value of _ZO_RESOLVE_SYMLINKS."#)
+    let pwd = if opts.resolve_symlinks { "\\command pwd -P" } else { "\\command pwd -L" }
+    out.push(r#"
+__zoxide_pwd() {
+    "#)
+    out.push(pwd)
+    out.push(r#"
+}
+
+# cd + custom logic based on the value of _ZO_ECHO.
+__zoxide_cd() {
+    # shellcheck disable=SC2164
+    \command cd -- "$@""#)
+    if opts.echo {
+        out.push(" && __zoxide_pwd")
+    }
+    out.push(r#"
+}
+
+# =============================================================================
+#
+# Hook configuration for zoxide.
+#
+
+"#)
+    if opts.hook == .None {
+        out.push("# -- not configured --")
+    } else if opts.hook == .Prompt {
+        out.push(r#"# Hook to add new entries to the database.
+__zoxide_hook() {
+    \command zoxide add -- "$(__zoxide_pwd || \command true)"
+}
+
+# Initialize hook.
+if [ "${PS1:=}" = "${PS1#*\$(__zoxide_hook)}" ]; then
+    PS1="${PS1}\$(__zoxide_hook)"
+fi"#)
+    } else {
+        out.push(r#"\command printf "%s\n%s\n" \
+    "zoxide: PWD hooks are not supported on POSIX shells." \
+    "        Use 'zoxide init posix --hook prompt' instead.""#)
+    }
+    out.push(r#"
+
+# Report common issues.
+__zoxide_doctor() {"#)
+    if opts.hook != .Prompt {
+        out.push(r#"
+    return 0"#)
+    } else {
+        out.push(r#"
+    [ "${_ZO_DOCTOR:-1}" -eq 0 ] && return 0
+    case "${PS1:-}" in
+    *__zoxide_hook*) return 0 ;;
+    *) ;;
+    esac
+
+    _ZO_DOCTOR=0
+    \command printf '%s\n' \
+        'zoxide: detected a possible configuration issue.' \
+        'Please ensure that zoxide is initialized right at the end of your shell configuration file.' \
+        '' \
+        'If the issue persists, consider filing an issue at:' \
+        'https://github.com/ajeetdsouza/zoxide/issues' \
+        '' \
+        'Disable this message by setting _ZO_DOCTOR=0.' \
+        '' >&2"#)
+    }
+    out.push(r#"
+}
+
+# =============================================================================
+#
+# When using zoxide with --no-cmd, alias these internal functions as desired.
+#
+
+# Jump to a directory using only keywords.
+__zoxide_z() {
+    __zoxide_doctor
+
+    if [ "$#" -eq 0 ]; then
+        __zoxide_cd ~
+    elif [ "$#" -eq 1 ] && [ "$1" = '-' ]; then
+        if [ -n "${OLDPWD}" ]; then
+            __zoxide_cd "${OLDPWD}"
+        else
+            # shellcheck disable=SC2016
+            \command printf 'zoxide: $OLDPWD is not set'
+            return 1
+        fi
+    elif [ "$#" -eq 1 ] && (\command cd -- "$1") >/dev/null 2>&1; then
+        __zoxide_cd "$1"
+    elif [ "$#" -eq 2 ] && [ "$1" = '--' ]; then
+        __zoxide_cd "$2"
+    else
+        __zoxide_result="$(\command zoxide query --exclude "$(__zoxide_pwd || \command true)" -- "$@")" &&
+            __zoxide_cd "${__zoxide_result}"
+    fi
+}
+
+# Jump to a directory using interactive search.
+__zoxide_zi() {
+    __zoxide_doctor
+    __zoxide_result="$(\command zoxide query --interactive -- "$@")" && __zoxide_cd "${__zoxide_result}"
+}
+
+# =============================================================================
+#
+# Commands for zoxide. Disable these using --no-cmd.
+#"#)
+    if opts.cmd is .Some(cmd) {
+        out.push(r#"
+
+\command unalias "#)
+        out.push(cmd)
+        out.push(r#" >/dev/null 2>&1 || \true
+"#)
+        out.push(cmd)
+        out.push(r#"() {
+    __zoxide_z "$@"
+}
+
+\command unalias "#)
+        out.push(cmd)
+        out.push(r#"i >/dev/null 2>&1 || \true
+"#)
+        out.push(cmd)
+        out.push(r#"i() {
+    __zoxide_zi "$@"
+}"#)
+    } else {
+        out.push(r#"
+
+# -- not configured --"#)
+    }
+    out.push(r#"
+
+# =============================================================================
+#
+# To initialize zoxide, add this to your configuration:
+#
+# eval "$(zoxide init posix --hook prompt)""#)
+    out
+}

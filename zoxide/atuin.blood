@@ -1,0 +1,115 @@
+/// Importing the directories that atuin saw commands run in.
+namespace zoxide
+
+priv const DAYS_BEFORE: [u64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+
+priv fn import_atuin(mut db: Database, mut notes: Vec<str>) needs { std.sys.Process, PathSys } fails { Error } {
+    let command = std.sys.command("atuin")
+    // atuin prints local time unless told otherwise.
+    for arg in ["history", "list", "--format={time}\t{directory}", "--print0", "--tz=utc"] { std.sys.arg(mut command, arg) }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        e => fail Error.io(e).context("failed to run `atuin`; is it installed and on PATH?"),
+    }
+    let bytes = std.bytes.Bytes.new()
+    let problem: Option<Error> = try {
+        while child.read_stdout_some(mut bytes)? > 0 {}
+        .None
+    } catch {
+        e => .Some(Error.io(e).context("could not read from atuin")),
+    }
+    try { let _ = std.sys.IoChild.close(move child)? } catch { std.sys.IoError { .. } => {} }
+
+    let all = bytes.view_of()
+    let previous: Option<str> = .None
+    let number: u64 = 0
+    let at: u64 = 0
+    while at < all.len() {
+        number += 1
+        let end = std.bytes.find_byte(all, at, all.len(), 0)
+        let record: [u8] = all[at..end]
+        at = end + 1
+        if record.len() == 0 { continue }
+        try {
+            let dir = parse_atuin(record)?
+            if previous is .Some(path) && path == dir.path { continue }
+            import_dir(mut db, dir, mut notes)
+            previous = .Some(dir.path)
+        } catch {
+            e => notes.push("line $number: ${e.inline()}"),
+        }
+    }
+    if problem is .Some(e) { notes.push("line ${number + 1}: ${e.inline()}") }
+}
+
+/// Reads `YYYY-MM-DD HH:MM:SS`, a tab and the directory.
+priv fn parse_atuin(record: [u8]) -> Dir fails { Error } {
+    let text = line_text(record)?
+    let tab = text.find_byte_in(0, text.len(), '\t')
+    if tab == text.len() { fail Error.new("invalid entry: $text") }
+    let raw: view str = text[..tab]
+    let last_accessed = try { parse_time(raw)? } catch {
+        e => fail e.clone().context("invalid timestamp: ${debug_quote(raw)}"),
+    }
+    Dir { path: text[tab + 1..].clone(), rank: 1.0, last_accessed }
+}
+
+/// The Unix time of `YYYY-MM-DD HH:MM:SS`, with the messages of Rust's `time` crate. A time before
+/// 1970 wraps around.
+priv fn parse_time(text: str) -> u64 fails { Error } {
+    let at: u64 = 0
+    let negative = text.starts_with("-")
+    if negative || text.starts_with("+") { at = 1 }
+    let year = number(text, mut at, 4, 0, 9999, "year")?
+    literal(text, mut at, '-')?
+    let month = number(text, mut at, 2, 1, 12, "month")?
+    literal(text, mut at, '-')?
+    let day = number(text, mut at, 2, 1, 31, "day")?
+    literal(text, mut at, ' ')?
+    let hour = number(text, mut at, 2, 0, 23, "hour")?
+    literal(text, mut at, ':')?
+    let minute = number(text, mut at, 2, 0, 59, "minute")?
+    literal(text, mut at, ':')?
+    let second = number(text, mut at, 2, 0, 60, "second")?
+    if at < text.len() { fail repeated("unexpected trailing characters; the end of input was expected", 2) }
+
+    // Counted from a multiple of 400 years before any date this accepts.
+    let y = if negative { 12000 - year } else { 12000 + year }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+    let days_in_month: u64 = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    if day > days_in_month { fail repeated("day was not in range", 3) }
+    if second == 60 { fail repeated("second was not in range", 3) }
+    let before = y - 1
+    let days = before * 365 + before / 4 - before / 100 + before / 400 + DAYS_BEFORE[month - 1] + day - 1
+    if leap && month > 2 { days += 1 }
+    let epoch: i64 = 5102072
+    let seconds = (days.to_i64() - epoch) * 86400 + (hour * 3600 + minute * 60 + second).to_i64()
+    seconds.to_u64()
+}
+
+priv fn number(text: str, mut at: u64, digits: u64, low: u64, high: u64, name: str) -> u64 fails { Error } {
+    let n: u64 = 0
+    for _ in 0..digits {
+        if at == text.len() || !std.text.is_ascii_digit(text.byte(at)) { fail bad_component(name) }
+        n = n * 10 + (text.byte(at) - '0').to_u64()
+        at += 1
+    }
+    if n < low || n > high { fail bad_component(name) }
+    n
+}
+
+priv fn bad_component(name: str) -> Error { repeated("the '$name' component could not be parsed", 2) }
+
+/// The `time` crate gives the message of an error again as its cause.
+priv fn repeated(message: str, times: u64) -> Error { Error { chain: Vec.filled(times, message.clone()) } }
+
+priv fn literal(text: str, mut at: u64, c: u8) fails { Error } {
+    if at == text.len() || text.byte(at) != c { fail repeated("a character literal was not valid", 2) }
+    at += 1
+}
