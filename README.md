@@ -22,7 +22,7 @@ shell. Completions are in `contrib/completions` and manual pages in `man`, both 
 ## Use the library
 
 ```sh
-blood pkg add github:Siemko/zoxide-blood@v0.11.0 --name zoxide --path zoxide --caps .Env,.Process --allow-ffi
+blood pkg add github:Siemko/zoxide-blood@v0.11.0 --name zoxide --path zoxide --caps .Env,.Process,.Random --allow-ffi
 ```
 
 ```blood
@@ -70,7 +70,7 @@ compare/run.py
 
 - **The original's tests.** Each has a test of the same name here. The ones for init scripts and completions run
   every combination of options through the shell itself and through linters. By default they use the shells you have
-  installed; `nix-shell --run 'blood test'` runs all of them, in the versions the original pins.
+  installed; `nix-shell --run 'blood test --timeout 600'` runs all of them, in the versions the original pins.
 - **`compare/run.py`** starts the original and the port with the same input and compares output, errors, exit code
   and the files left behind. It needs Python 3 and zoxide 0.11.0. The 5,776 cases cover help and errors with and
   without colour, random arguments, databases, queries and changes, broken files, every importer, every init script,

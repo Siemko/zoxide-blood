@@ -22,7 +22,7 @@ jobs:
             original: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Blood
         run: |
@@ -43,7 +43,7 @@ jobs:
   shells:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
         with:
           nix_path: nixpkgs=https://github.com/NixOS/nixpkgs/archive/ec9ef366451af88284d7dfd18ee017b7e86a0710.tar.gz
@@ -54,4 +54,4 @@ jobs:
           sh install.sh --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - run: nix-shell --run 'blood test'
+      - run: nix-shell --run 'blood test --timeout 600'
