@@ -23,6 +23,11 @@ priv fn total_order_key(x: f64) -> i64 {
     bits ^ ((bits >> 63).to_u64() >> 1).to_i64()
 }
 
+priv fn is_sorted(keys: Vec<i64>) -> bool {
+    for i in 1..keys.len() { if keys[i] < keys[i - 1] { return false } }
+    true
+}
+
 /// Where each sorted position takes its element from.
 priv fn sorted_order(keys: Vec<i64>) -> Vec<u64> {
     let v: Vec<Slot> = Vec.with_capacity(keys.len())

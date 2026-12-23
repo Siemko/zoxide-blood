@@ -189,3 +189,35 @@ priv fn pad_start(s: str, width: u64, fill: u8) -> str {
     out.push(s)
     out
 }
+
+/// Writes `n`, which has at most `width` digits, with `fill` in front.
+priv fn push_digits(mut out: std.bytes.Bytes, n: u64, width: u64, fill: u8) {
+    let digits: [u8; 20] = [fill; 20]
+    let rest = n
+    let at: u64 = 20
+    loop {
+        at -= 1
+        digits[at] = '0' + (rest % 10).to_u8()
+        rest /= 10
+        if rest == 0 { break }
+    }
+    out.push_bytes(digits[20 - width..20])
+}
+
+/// Writes `x` with 1 or 2 `decimals` and `fill` in front, `width` wide. `x` is not negative, and
+/// small enough to fit.
+priv fn push_fixed(mut out: std.bytes.Bytes, x: f64, decimals: u64, width: u64, fill: u8) {
+    let unit: u64 = if decimals == 1 { 10 } else { 100 }
+    let scaled = x * unit.to_f64()
+    let whole = scaled.to_u64()
+    let rest = scaled - whole.to_f64()
+    if rest > 0.499999 && rest < 0.500001 {
+        // The multiplication may have crossed a tie, or made one.
+        out.push_str(pad_start(std.text.fmt_f64_fixed_ties_even(x, decimals), width, fill))
+        return
+    }
+    let n = if rest > 0.5 { whole + 1 } else { whole }
+    push_digits(mut out, n / unit, width - decimals - 1, fill)
+    out.push_byte('.')
+    push_digits(mut out, n % unit, decimals, '0')
+}

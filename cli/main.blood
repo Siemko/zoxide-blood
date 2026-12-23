@@ -128,7 +128,7 @@ priv fn remove(m: Matches) needs { std.os.Libc, std.sys.Env, std.sys.Random, zox
 
 priv fn import(m: Matches) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, zoxide.PathSys } fails { zoxide.Error } {
     let db = open_database()?
-    if !m.has("merge") && !db.dirs().is_empty() {
+    if !m.has("merge") && db.len() > 0 {
         fail zoxide.Error.new("current database is not empty, specify --merge to continue anyway")
     }
     let source: zoxide.Source = match m.command {
@@ -154,14 +154,11 @@ priv fn query(m: Matches) needs { std.os.Libc, std.sys.Env, std.sys.Process, std
     let exclude = m.text("exclude")
 
     if m.has("interactive") {
-        query_interactive(mut db, mut q, now, exclude, m.has("score"))?
+        query_interactive(mut db, mut q, exclude, m.has("score"))?
     } else if m.has("list") {
         let out = std.bytes.Bytes.new()
-        while q.next(mut db) is .Some(dir) {
-            if is_path(exclude, dir.path) { continue }
-            out.push_str(if m.has("score") { dir.show_scored(now, " ") } else { dir.path.clone() })
-            out.push_byte('\n')
-        }
+        let format = zoxide.ListFormat { score_separator: if m.has("score") { .Some(" ") } else { .None }, exclude }
+        let _ = q.list(mut db, format, mut out, 0xFFFF_FFFF_FFFF_FFFF)
         print(out.view_of(), "stdout")?
     } else {
         let found = q.next(mut db)

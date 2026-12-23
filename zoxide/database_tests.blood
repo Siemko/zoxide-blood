@@ -74,7 +74,7 @@ test "write_preserves_permissions" {
         std.sys.Fs.write(path, std.bytes.of_str("old"))?
         let _ = std.sys.Process.run_status(std.sys.argv_command(["chmod", "600", path.clone()]))?
 
-        write_file(std.path.OsPath.from_str(path), "new")?
+        write_file(std.path.OsPath.from_str(path), "new", .Ordered)?
 
         assert std.sys.Fs.read_text(path)? == "new"
         assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
@@ -105,4 +105,54 @@ test "query" {
     assert !matches(["foo", "o", "bar"], "/foo/bar")
     assert !matches(["/foo/", "/bar"], "/foo/bar")
     assert matches(["/foo/", "/bar"], "/foo/baz/bar")
+}
+
+priv fn read_back(line: str) -> str {
+    let file: [u8] = line
+    match (try parse(file)) {
+        .Ok(entries) => std.text.from_utf8_lossy(serialize(file, entries).view_of()),
+        .Err(e) => e.inline(),
+    }
+}
+
+test "lines are saved in the usual layout, however they came" {
+    let usual = "0946684800\t0000002.00\t/foo bar\n"
+    assert read_back(usual) == usual
+    assert read_back("946684800 2 /foo bar") == usual
+    assert read_back("\n 0946684800\t0000002.00\t/foo bar\r\n\n") == usual
+    assert read_back("0946684800\t0000002.00\t/foo bar") == usual
+    assert read_back("0000000001\t0000000.00\t/a\n") == "0000000001\t0000000.01\t/a\n"
+    assert read_back("12345678901\t0000001.00\t/a\n") == "12345678901\t0000001.00\t/a\n"
+    assert read_back("0946684800\t0000002.00\t \n") == "line 1: expected: <timestamp> <rank> <path>"
+    assert read_back("09466848x0\t0000002.00\t/a\n").starts_with("line 1: could not parse timestamp: 09466848x0")
+    assert read_back("${usual}0946684800\t00000:2.00\t/a\n").starts_with("line 2: could not parse rank: 00000:2.00")
+}
+
+test "saving writes only what changed" {
+    provide { std.sys.Host, std.os.Libc, PathSys } {
+        let temp = std.test.TempDir.with_prefix("zoxide")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.test.TempDir.path(temp).clone()
+        let path = "$dir/db.txt"
+        let sorted = "${NOW}\t0000001.00\t/a\n${NOW}\t0000002.00\t/b\n".replace("946684800", "0946684800")
+        std.sys.Fs.write(path, std.bytes.of_str(sorted))?
+        let before = std.sys.Fs.stat(path)?.modified
+
+        let db = open_in(dir)?
+        let q = Query.start(mut db, NOW, [])
+        assert db.is_dirty() && q.next(mut db) is .Some(_)
+        db.save()?
+        assert std.sys.Fs.stat(path)?.modified == before && std.sys.Fs.read_text(path)? == sorted
+
+        let db = open_in(dir)?
+        assert db.remove("/a")
+        db.save()?
+        assert std.sys.Fs.read_text(path)? == "0946684800\t0000002.00\t/b\n"
+
+        std.sys.Fs.write(path, std.bytes.of_str("\n"))?
+        let db = open_in(dir)?
+        db.sort_by_score(NOW)
+        db.save()?
+        assert std.sys.Fs.read_text(path)? == ""
+    }
 }

@@ -10,11 +10,29 @@ priv const UTF8_BOM: [u8; 3] = b"\xEF\xBB\xBF"
 priv const MAX_SHOWN_ERRORS: u64 = 8
 priv const LINE_FORMAT: str = "expected: <timestamp> <rank> <path>"
 
+/// The `from` of an entry that has no line it could be saved as.
+priv const NO_LINE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
 pub struct Database {
     priv path: std.path.OsPath
-    priv entries: Vec<Dir>
+    /// The file as it was read, then the paths added since. All of it is UTF-8.
+    priv text: std.bytes.Bytes
+    /// How much of `text` is the file, if there was one.
+    priv file_len: Option<u64>
+    priv entries: Vec<Entry>
     priv dirty: bool
     priv exclude: Vec<Pattern>
+}
+
+/// A directory whose path is `text[path..end]`.
+@derive(Copy)
+priv struct Entry {
+    /// Where its line starts, if `text[from..=end]` is just what saving it would write.
+    from: u64
+    path: u64
+    end: u64
+    rank: f64
+    last_accessed: u64
 }
 
 /// Reads the database of `config`, or starts an empty one. A database from before the text format
@@ -22,10 +40,13 @@ pub struct Database {
 pub fn Database.open(move config: Config, mut notes: Vec<str>) -> Database needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } {
     let direct = config.data_dir.join_str("db.txt")
     let path = try { real_path(direct.view_of())? } catch { std.os.Errno { .. } => direct }
-    let db = Database { path, entries: [], dirty: false, exclude: move config.exclude }
+    let db = Database.empty(move path)
+    db.exclude = move config.exclude
 
-    if read_database(db.path)? is .Some(bytes) {
+    if move read_database(db.path)? is .Some(bytes) {
         db.entries = try { parse(bytes.view_of())? } catch { e => fail unparsable(e, db.path) }
+        db.file_len = .Some(bytes.len())
+        db.text = move bytes
         return db
     }
     try { create_dir_all(config.data_dir.view_of())? } catch {
@@ -39,7 +60,7 @@ pub fn Database.open(move config: Config, mut notes: Vec<str>) -> Database needs
 
 /// An empty database that would be saved to `path`.
 pub fn Database.empty(move path: std.path.OsPath) -> Database {
-    Database { path, entries: [], dirty: false, exclude: [] }
+    Database { path, text: std.bytes.Bytes.new(), file_len: .None, entries: [], dirty: false, exclude: [] }
 }
 
 priv fn read_database(path: std.path.OsPath) -> Option<std.bytes.Bytes> needs { std.os.Libc, PathSys } fails { Error } {
@@ -59,7 +80,8 @@ priv fn Database.migrate(mut db: Database, bytes: [u8], from: std.path.OsPath, m
     for dir in try { parse_legacy(bytes)? } catch { e => fail unparsable(e, from) } {
         db.add_unchecked(dir.path, dir.rank, dir.last_accessed)
     }
-    db.save()?
+    // What this was made from is about to go.
+    db.save_as(.Stable)?
     try { std.os.unlink_bytes(from.view_of())? } catch {
         std.os.Errno { code } => {
             notes.push("zoxide: could not remove legacy database: ${from.to_str_lossy()}: ${os_message(code)}")
@@ -68,15 +90,45 @@ priv fn Database.migrate(mut db: Database, bytes: [u8], from: std.path.OsPath, m
 }
 
 /// Writes the database back if anything changed.
-pub fn Database.save(mut db: Database) needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } {
+///
+/// After a crash the file is the old one or the new one, never a mix. Unlike zoxide this doesn't
+/// wait until the disk has the new one for good, which takes longer than all the rest together.
+pub fn Database.save(mut db: Database) needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } { db.save_as(.Ordered)? }
+
+priv fn Database.save_as(mut db: Database, mode: std.os.SyncMode) needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } {
     if !db.dirty { return }
-    try { write_file(db.path, serialize(db.entries).view_of())? } catch {
-        e => fail e.clone().context("could not write to database"),
+    // Most queries leave the file as it is. Without the right to write, the user must hear about it.
+    if !is_file(db) || !can_write(parent(db.path.view_of())) {
+        try { write_file(db.path, serialize(db.text.view_of(), db.entries).view_of(), mode)? } catch {
+            e => fail e.clone().context("could not write to database"),
+        }
+        db.file_len = .None
     }
     db.dirty = false
 }
 
-pub fn Database.dirs(db: Database) -> view Vec<Dir> from { db } { db.entries }
+/// Whether the entries are the lines of the file, all of them and in order.
+priv fn is_file(db: Database) -> bool {
+    let .Some(len) = db.file_len else { return false }
+    let at: u64 = 0
+    for e in db.entries {
+        if e.from != at { return false }
+        at = e.end + 1
+    }
+    at == len
+}
+
+/// A copy of every directory, in the order of the file.
+pub fn Database.dirs(db: Database) -> Vec<Dir> { [dir_of(db, entry) for entry in db.entries] }
+
+pub fn Database.len(db: Database) -> u64 { db.entries.len() }
+
+priv fn dir_of(db: Database, entry: Entry) -> Dir {
+    Dir { path: std.text.from_utf8_lossy(path_of(db, entry)), rank: entry.rank, last_accessed: entry.last_accessed }
+}
+
+@inline
+priv fn path_of(db: Database, entry: Entry) -> [u8] from { db } { db.text.view_of()[entry.path..entry.end] }
 
 /// Whether there is something to save.
 pub fn Database.is_dirty(db: Database) -> bool { db.dirty }
@@ -103,6 +155,7 @@ priv fn Database.change(mut db: Database, path: str, by: f64, now: u64) -> Optio
         return .None
     }
     db.entries[i].rank = at_least_zero(db.entries[i].rank + by)
+    db.entries[i].from = NO_LINE
     db.dirty = true
     .Some(i)
 }
@@ -110,7 +163,9 @@ priv fn Database.change(mut db: Database, path: str, by: f64, now: u64) -> Optio
 /// Adds `path` without looking for it first. Call `dedup` afterwards if it may be there already.
 pub fn Database.add_unchecked(mut db: Database, path: str, rank: f64, last_accessed: u64) {
     if is_excluded(db, path) { return }
-    db.entries.push(Dir { path: path.clone(), rank, last_accessed })
+    let start = db.text.len()
+    db.text.push_str(path)
+    db.entries.push(Entry { from: NO_LINE, path: start, end: db.text.len(), rank, last_accessed })
     db.dirty = true
 }
 
@@ -121,7 +176,11 @@ pub fn Database.remove(mut db: Database, path: str) -> bool {
     true
 }
 
-priv fn Database.position(db: Database, path: str) -> Option<u64> { db.entries.find_index({ dir => dir.path == path }) }
+priv fn Database.position(db: Database, path: str) -> Option<u64> {
+    let text = db.text.view_of()
+    let wanted: [u8] = path
+    db.entries.find_index({ e => e.end - e.path == wanted.len() && text[e.path..e.end].eq(wanted) })
+}
 
 /// Fills the place of entry `i` with the last one.
 priv fn drop_entry(mut db: Database, i: u64) {
@@ -134,13 +193,14 @@ priv fn drop_entry(mut db: Database, i: u64) {
 /// Shrinks every rank once their total passes `max_age`, and drops what falls below 1.
 pub fn Database.age(mut db: Database, max_age: f64) {
     let total = 0.0
-    for dir in db.entries { total += dir.rank }
+    for entry in db.entries { total += entry.rank }
     if total <= max_age { return }
     let factor = 0.9 * max_age / total
     let i = db.entries.len()
     while i > 0 {
         i -= 1
         db.entries[i].rank *= factor
+        db.entries[i].from = NO_LINE
         if db.entries[i].rank < 1.0 { drop_entry(mut db, i) }
     }
     db.dirty = true
@@ -152,84 +212,114 @@ pub fn Database.dedup(mut db: Database) {
     let i = db.entries.len()
     while i > 1 {
         i -= 1
-        if db.entries[i].path != db.entries[i - 1].path { continue }
+        if !same_path(db, i, i - 1) { continue }
         let rank = db.entries[i].rank
         let last_accessed = db.entries[i].last_accessed
         db.entries[i - 1].rank += rank
+        db.entries[i - 1].from = NO_LINE
         if last_accessed > db.entries[i - 1].last_accessed { db.entries[i - 1].last_accessed = last_accessed }
         drop_entry(mut db, i)
     }
 }
 
+priv fn same_path(db: Database, a: u64, b: u64) -> bool { path_of(db, db.entries[a]).eq(path_of(db, db.entries[b])) }
+
 pub fn Database.sort_by_path(mut db: Database) {
     let order = Vec.from_fn(db.entries.len(), { i => i })
-    order.sort_by({ a, b => std.text.cmp(db.entries[a].path, db.entries[b].path) })
+    order.sort_by({ a, b => std.bytes.cmp(path_of(db, db.entries[a]), path_of(db, db.entries[b])) })
     // Equal paths get equal keys, so the sort that follows sees the same ties Rust's would.
     let keys: Vec<i64> = Vec.filled(db.entries.len(), 0)
     let key: i64 = 0
     for i in 0..order.len() {
-        if i > 0 && db.entries[order[i]].path != db.entries[order[i - 1]].path { key += 1 }
+        if i > 0 && !same_path(db, order[i], order[i - 1]) { key += 1 }
         keys[order[i]] = key
     }
-    db.reorder(sorted_order(keys))
+    db.reorder(keys)
 }
 
 /// Orders the directories from the lowest score to the highest.
 pub fn Database.sort_by_score(mut db: Database, now: u64) {
-    db.reorder(sorted_order([total_order_key(dir.score(now)) for dir in db.entries]))
+    db.reorder([total_order_key(weighted(entry.rank, entry.last_accessed, now)) for entry in db.entries])
 }
 
-priv fn Database.reorder(mut db: Database, order: Vec<u64>) {
-    let old: Vec<Option<Dir>> = Vec.with_capacity(order.len())
-    for dir in move std.mem.take(mut db.entries) { old.push(.Some(move dir)) }
-    db.entries.reserve(order.len())
-    for i in order {
-        if move std.mem.take(mut old[i]) is .Some(dir) { db.entries.push(move dir) }
-    }
+priv fn Database.reorder(mut db: Database, keys: Vec<i64>) {
     db.dirty = true
+    if is_sorted(keys) { return }
+    db.entries = [db.entries[i] for i in sorted_order(keys)]
 }
 
 /// Whether `path` matches an excluded glob, or has a line break, which the file can't hold.
-priv fn is_excluded(db: Database, path: str) -> bool {
-    path.contains("\n") || path.contains("\r") || db.exclude.any({ glob => glob.matches(path) })
+priv fn is_excluded(db: Database, path: [u8]) -> bool {
+    std.bytes.find_byte2(path, 0, path.len(), '\n', '\r') < path.len() || db.exclude.any({ glob => glob_matches(glob, path) })
 }
 
 priv fn at_least_zero(x: f64) -> f64 { if x > 0.0 { x } else { 0.0 } }
 
-priv fn serialize(entries: Vec<Dir>) -> std.bytes.Bytes {
+priv fn serialize(text: [u8], entries: Vec<Entry>) -> std.bytes.Bytes {
     let size: u64 = 0
-    for dir in entries { size += 2 * (COLUMN_WIDTH + 1) + dir.path.len() + 1 }
+    for e in entries { size += 2 * (COLUMN_WIDTH + 1) + (e.end - e.path) + 1 }
     let out = std.bytes.Bytes.with_capacity(size)
-    for dir in entries {
-        // zoxide writes `NaN` here, which it then can't read back.
-        let rank = if dir.rank.is_nan() { MIN_RANK } else { limit(dir.rank, MIN_RANK, MAX_RANK) }
-        out.push_str(pad_start("${dir.last_accessed}", COLUMN_WIDTH, '0'))
-        out.push_byte('\t')
-        out.push_str(pad_start(std.text.fmt_f64_fixed_ties_even(rank, 2), COLUMN_WIDTH, '0'))
-        out.push_byte('\t')
-        out.push_str(dir.path)
-        out.push_byte('\n')
+    // Lines that follow each other in the file as well are copied together.
+    let from: u64 = 0
+    let to: u64 = 0
+    for e in entries {
+        if e.from == to && from < to {
+            to = e.end + 1
+            continue
+        }
+        out.push_bytes(text[from..to])
+        if e.from == NO_LINE {
+            from = 0
+            to = 0
+            push_line(mut out, e, text[e.path..e.end])
+        } else {
+            from = e.from
+            to = e.end + 1
+        }
     }
+    out.push_bytes(text[from..to])
     out
 }
 
-priv fn parse(file: [u8]) -> Vec<Dir> fails { Error } {
-    let bytes: [u8] = if file.starts_with(UTF8_BOM) { file[UTF8_BOM.len()..] } else { file }
-    let dirs: Vec<Dir> = []
+priv fn push_line(mut out: std.bytes.Bytes, e: Entry, path: [u8]) {
+    // zoxide writes `NaN` here, which it then can't read back.
+    let rank = if e.rank.is_nan() { MIN_RANK } else { limit(e.rank, MIN_RANK, MAX_RANK) }
+    if e.last_accessed > 9_999_999_999 {
+        out.push_str("${e.last_accessed}")
+    } else {
+        push_digits(mut out, e.last_accessed, COLUMN_WIDTH, '0')
+    }
+    out.push_byte('\t')
+    push_fixed(mut out, rank, 2, COLUMN_WIDTH, '0')
+    out.push_byte('\t')
+    out.push_bytes(path)
+    out.push_byte('\n')
+}
+
+priv fn parse(file: [u8]) -> Vec<Entry> fails { Error } {
+    let entries: Vec<Entry> = Vec.with_capacity(file.len() / 64 + 1)
     let errors: Vec<str> = []
+    let valid = file.is_valid_utf8()
     let line: u64 = 0
-    let at: u64 = 0
-    while at <= bytes.len() {
+    let at: u64 = if file.starts_with(UTF8_BOM) { UTF8_BOM.len() } else { 0 }
+    while at <= file.len() {
         line += 1
-        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if valid && parse_plain_line(file, at) is .Some(entry) {
+            entries.push(entry)
+            at = entry.end + 1
+            continue
+        }
+        let end = std.bytes.find_byte(file, at, file.len(), '\n')
         try {
-            if parse_line(bytes[at..end])? is .Some(dir) { dirs.push(dir.clone()) }
+            if parse_line(file[at..end])? is .Some(entry) {
+                entries.push(Entry { from: NO_LINE, path: at + entry.path, end: at + entry.end, rank: entry.rank, last_accessed: entry.last_accessed })
+            }
         } catch {
             e => errors.push("line $line: ${e.inline()}"),
         }
         at = end + 1
     }
-    if errors.is_empty() { return dirs }
+    if errors.is_empty() { return entries }
     let total = errors.len()
     if total > MAX_SHOWN_ERRORS {
         errors.truncate(MAX_SHOWN_ERRORS)
@@ -238,8 +328,34 @@ priv fn parse(file: [u8]) -> Vec<Dir> fails { Error } {
     fail Error.new(std.text.join(errors, "\n"))
 }
 
-/// Reads one line, or answers `.None` for a blank one.
-priv fn parse_line(bytes: [u8]) -> Option<Dir> fails { Error } {
+/// Reads the line at `at` if it is laid out as `push_line` writes it, with nothing to look out for.
+priv fn parse_plain_line(file: [u8], at: u64) -> Option<Entry> {
+    // Ten digits, a tab, seven digits, a point, two digits, a tab and the path.
+    if at + 23 >= file.len() || file[at + 10] != '\t' || file[at + 18] != '.' || file[at + 21] != '\t' { return .None }
+    let first = file[at + 22]
+    if first <= ' ' || first >= 0x7F { return .None }
+    let time: u64 = 0
+    let rank: u64 = 0
+    let odd: u64 = 0
+    for i in at..at + 10 {
+        let digit = file[i].to_u64() ^ '0'
+        odd |= digit + 6
+        time = time * 10 + digit
+    }
+    for i in at + 11..at + 21 {
+        if i == at + 18 { continue }
+        let digit = file[i].to_u64() ^ '0'
+        odd |= digit + 6
+        rank = rank * 10 + digit
+    }
+    if odd > 15 || rank == 0 { return .None }
+    let end = std.bytes.find_byte(file, at + 22, file.len(), '\n')
+    if end == file.len() || file[end - 1] == '\r' { return .None }
+    .Some(Entry { from: at, path: at + 22, end, rank: rank.to_f64() / 100.0, last_accessed: time })
+}
+
+/// Reads one line, or answers `.None` for a blank one. The path is `bytes[path..end]`.
+priv fn parse_line(bytes: [u8]) -> Option<Entry> fails { Error } {
     let whole = try { utf8(bytes)? } catch { e => fail e.clone().context("invalid UTF-8") }
     let line: view str = if whole.ends_with("\r") { whole[..whole.len() - 1] } else { whole }
     let time_at = skip_whitespace(line, 0)
@@ -260,5 +376,5 @@ priv fn parse_line(bytes: [u8]) -> Option<Dir> fails { Error } {
     if rank.is_nan() { fail Error.new("could not parse rank: NaN") }
     let path_at = skip_whitespace(line, rank_end)
     if path_at == line.len() { fail Error.new(LINE_FORMAT) }
-    .Some(Dir { path: line[path_at..].clone(), rank, last_accessed })
+    .Some(Entry { from: NO_LINE, path: path_at, end: line.len(), rank, last_accessed })
 }

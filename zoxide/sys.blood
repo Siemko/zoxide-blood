@@ -15,6 +15,7 @@ pub shareable extern service PathSys {
     fn realpath_linux(path: std.ffi.CStr, mut out: [u8]) -> u64 = "realpath";
     fn getcwd(mut out: [u8]) -> u64 = "getcwd";
     fn lstat(path: std.ffi.CStr, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access";
     fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
     fn getuid() -> u32 = "getuid";
     fn getpwuid_r(uid: u32, mut entry: Passwd, mut buffer: [u8], mut found: u64) -> i32 = "getpwuid_r";
@@ -89,6 +90,14 @@ priv fn change_owner(fd: i32, uid: u32, gid: u32) needs { PathSys } {
 }
 
 priv fn exp(x: f64) -> f64 needs { PathSys } { PathSys.exp(x) }
+
+/// Whether this user may create files in `dir`.
+priv fn can_write(dir: [u8]) -> bool needs { PathSys } {
+    let write_and_enter: i32 = 3
+    provide { std.mem.Arena } {
+        try { PathSys.access(std.ffi.CStr.from_bytes(dir)?, write_and_enter) == 0 } catch { std.Malformed { .. } => false }
+    }
+}
 
 priv fn is_directory(st: std.sys.CStat) -> bool { std.sys.stat_mode(st) & 0o170000 == 0o040000 }
 

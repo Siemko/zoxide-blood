@@ -122,9 +122,9 @@ priv struct TempFile {
 }
 
 /// Replaces the contents of `path` in one step: readers see the old file or the new one.
-priv fn write_file(path: std.path.OsPath, contents: [u8]) needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } {
+priv fn write_file(path: std.path.OsPath, contents: [u8], mode: std.os.SyncMode) needs { std.os.Libc, std.sys.Random, PathSys } fails { Error } {
     let (fd, temp) = create_temp(parent(path.view_of()))?
-    try { fill_and_rename(move fd, temp, path, contents)? } catch {
+    try { fill_and_rename(move fd, temp, path, contents, mode)? } catch {
         e => {
             std.os.unlink_bytes_quiet(temp.view_of())
             fail e
@@ -132,13 +132,13 @@ priv fn write_file(path: std.path.OsPath, contents: [u8]) needs { std.os.Libc, s
     }
 }
 
-priv fn fill_and_rename(move fd: std.os.Fd, temp: std.path.OsPath, path: std.path.OsPath, contents: [u8]) needs { std.os.Libc, PathSys } fails { Error } {
+priv fn fill_and_rename(move fd: std.os.Fd, temp: std.path.OsPath, path: std.path.OsPath, contents: [u8], mode: std.os.SyncMode) needs { std.os.Libc, PathSys } fails { Error } {
     defer std.os.close_quiet(move fd)
     try { std.os.write_all(fd, contents)? } catch {
         std.os.Errno { code } => fail Error.os(code).context("could not write to file: ${temp.to_str_lossy()}"),
     }
     keep_owner_and_mode(fd, path)
-    try { std.os.sync_as(fd, .Stable)? } catch {
+    try { std.os.sync_as(fd, mode)? } catch {
         std.os.Errno { code } => fail Error.os(code).context("could not sync writes to file: ${temp.to_str_lossy()}"),
     }
     try { std.os.rename_bytes(temp.view_of(), path.view_of())? } catch {

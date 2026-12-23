@@ -15,23 +15,33 @@ pub struct Dir {
 }
 
 /// The rank, weighted by how recent the last visit was.
-pub fn Dir.score(d: Dir, now: u64) -> f64 {
-    let age = if now > d.last_accessed { now - d.last_accessed } else { 0 }
+pub fn Dir.score(d: Dir, now: u64) -> f64 { weighted(d.rank, d.last_accessed, now) }
+
+priv fn weighted(rank: f64, last_accessed: u64, now: u64) -> f64 {
+    let age = if now > last_accessed { now - last_accessed } else { 0 }
     if age < HOUR {
-        d.rank * 4.0
+        rank * 4.0
     } else if age < DAY {
-        d.rank * 2.0
+        rank * 2.0
     } else if age < WEEK {
-        d.rank * 0.5
+        rank * 0.5
     } else {
-        d.rank * 0.25
+        rank * 0.25
     }
 }
 
 /// The score, `separator` and the path, as `  12.0 /home`.
 pub fn Dir.show_scored(d: Dir, now: u64, separator: str) -> str {
-    let score = std.text.fmt_f64_fixed_ties_even(limit(d.score(now), 0.0, MAX_SHOWN_SCORE), 1)
-    "${pad_start(score, 6, ' ')}$separator${d.path}"
+    let out = std.bytes.Bytes.new()
+    push_scored(mut out, d.score(now), separator, d.path)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_scored(mut out: std.bytes.Bytes, score: f64, separator: str, path: [u8]) {
+    let shown = limit(score, 0.0, MAX_SHOWN_SCORE)
+    if shown.is_nan() { out.push_str("   NaN") } else { push_fixed(mut out, shown, 1, 6, ' ') }
+    out.push_str(separator)
+    out.push_bytes(path)
 }
 
 /// `x` moved into `low..=high`. A NaN stays one.

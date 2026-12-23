@@ -57,6 +57,10 @@ pub fn main() fails { zoxide.Error, std.sys.IoError } {
   or imports entries, and then can't read its own database. The port writes the lowest rank, `0.01`.
 - **Unreadable import files.** When reading fails, as it does for a directory, the original's `zoxide import` never
   ends. The port reports the error and stops.
+- **Saving.** The original rewrites its database after every query and waits until the disk has stored it for good.
+  The port skips the write when nothing changed. Otherwise it only makes sure that the data reaches the disk before
+  the new file takes the old one's place. A crash or power cut still leaves a whole database, but can undo the last
+  few visits. Converting a database from before the text format still waits.
 - **Environment variables that aren't UTF-8** reach fzf with the bad bytes replaced by `�`.
 
 Windows isn't supported.

@@ -19,6 +19,8 @@ priv enum Token {
 /// A compiled glob. `*` also matches slashes, and a leading dot is nothing special.
 pub struct Pattern {
     priv tokens: Vec<Token>
+    /// The one text it matches, unless it has wildcards.
+    priv literal: Option<str>
 }
 
 priv enum Match {
@@ -77,7 +79,7 @@ pub fn Pattern.new(text: str) -> Pattern fails { Error } {
             i += 1
         }
     }
-    Pattern { tokens }
+    Pattern { tokens, literal: literal_of(tokens) }
 }
 
 /// A pattern that matches `text` and nothing else.
@@ -95,8 +97,26 @@ pub fn Pattern.escape(text: str) -> str {
     out
 }
 
-pub fn Pattern.matches(p: Pattern, text: str) -> bool {
-    matches_from(p.tokens, 0, chars_of(text), 0) is .Yes
+priv fn literal_of(tokens: Vec<Token>) -> Option<str> {
+    let out = ""
+    for token in tokens {
+        match token {
+            .Char { c } => out.push_scalar(c),
+            .Within { ranges, negated } if !negated && ranges.len() == 1 && ranges[0].low == ranges[0].high => out.push_scalar(ranges[0].low),
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+pub fn Pattern.matches(p: Pattern, text: str) -> bool { glob_matches(p, text) }
+
+/// `matches` for bytes that are UTF-8.
+priv fn glob_matches(p: Pattern, text: [u8]) -> bool {
+    match p.literal {
+        .Some(only) => text.eq(only),
+        .None => matches_from(p.tokens, 0, chars_of(std.text.from_utf8_lossy(text)), 0) is .Yes,
+    }
 }
 
 priv fn char_ranges(chars: Vec<u32>, from: u64, to: u64) -> Vec<CharRange> {

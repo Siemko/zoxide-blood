@@ -4,10 +4,13 @@ namespace zoxide_cli
 /// How wide the score column is with its separator.
 priv const SCORE_WIDTH: u64 = 7
 
+/// How much to find for fzf before handing it over.
+priv const CHUNK: u64 = 8192
+
 priv const EDIT_KEYS: str = "btab:up,ctrl-r:reload(zoxide edit reload),ctrl-d:reload(zoxide edit delete {2..}),ctrl-w:reload(zoxide edit increment {2..}),ctrl-s:reload(zoxide edit decrement {2..}),ctrl-z:ignore,double-click:ignore,enter:abort,start:reload(zoxide edit reload),tab:down"
 priv const EDIT_HEADER: str = "ctrl-r:reload   \tctrl-d:delete\nctrl-w:increment\tctrl-s:decrement\n\n SCORE\tPATH"
 
-priv fn query_interactive(mut db: zoxide.Database, mut q: zoxide.Query, now: u64, exclude: Option<str>, scored: bool) needs { std.os.Libc, std.sys.Env, std.sys.Process, zoxide.PathSys } fails { zoxide.Error, Silent } {
+priv fn query_interactive(mut db: zoxide.Database, mut q: zoxide.Query, exclude: Option<str>, scored: bool) needs { std.os.Libc, std.sys.Env, std.sys.Process, zoxide.PathSys } fails { zoxide.Error, Silent } {
     let options = std.os.env_bytes("_ZO_FZF_OPTS")
     let fzf = if options is .Some(value) {
         spawn_fzf([], ["FZF_DEFAULT_OPTS=${std.text.from_utf8_lossy(value.view_of())}"])?
@@ -17,12 +20,13 @@ priv fn query_interactive(mut db: zoxide.Database, mut q: zoxide.Query, now: u64
             "--height=45%", "--info=inline", "--layout=reverse", "--tabstop=1", "--exit-0",
         ])?
     }
-    while q.next(mut db) is .Some(dir) {
-        if is_path(exclude, dir.path) { continue }
-        let line = dir.show_scored(now, "\t")
-        line.push("\0")
+    let format = zoxide.ListFormat { score_separator: .Some("\t"), end: 0, exclude: exclude.clone() }
+    let more = true
+    while more {
+        let out = std.bytes.Bytes.new()
+        more = q.list(mut db, format, mut out, CHUNK)
         // fzf may choose before it has seen everything.
-        try { fzf.write_all(line)? } catch {
+        try { fzf.write_all(out.view_of())? } catch {
             e => {
                 if e.kind is .BrokenPipe { break }
                 fzf.abort()
@@ -62,10 +66,11 @@ priv fn edit(m: Matches) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.
     }
     db.save()?
     let out = std.bytes.Bytes.new()
-    let i = db.dirs().len()
+    let dirs = db.dirs()
+    let i = dirs.len()
     while i > 0 {
         i -= 1
-        out.push_str(db.dirs()[i].show_scored(now, "\t"))
+        out.push_str(dirs[i].show_scored(now, "\t"))
         out.push_byte(0)
     }
     print(out.view_of(), "fzf")?

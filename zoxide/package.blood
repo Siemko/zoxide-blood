@@ -9,6 +9,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "__xpg_strerror_r",
+            "access",
             "exp",
             "fchown",
             "getcwd",

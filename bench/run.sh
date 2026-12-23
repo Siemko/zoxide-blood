@@ -19,14 +19,26 @@ for i in range(int(sys.argv[1])):
     path = "/".join(["", "home", "me"] + [rng.choice(words) for _ in range(rng.randrange(1, 6))] + [f"{rng.choice(words)}{i}"])
     print(f"{now - rng.randrange(10**7):010}\t{rng.random() * 100 + 0.01:010.2f}\t{path}")
 PY
+  cp "$work/$size/db.txt" "$work/$size.txt"
 done
 
-# Both use the same database, which they leave the way they found it.
+# Stands in for fzf: reads the whole list and picks something.
+mkdir "$work/bin"
+printf '#!/bin/sh\ncat > /dev/null\nprintf "   1.0\\t/picked\\n"\n' > "$work/bin/fzf"
+chmod +x "$work/bin/fzf"
+export PATH="$work/bin:$PATH"
+
+# Both use the same database. `reset` puts it back out of order before each run, so that a query has
+# something to save; otherwise only the first one does.
 compare() {
-  local name=$1
+  local name=$1 prepare=()
   export _ZO_DATA_DIR="$work/$2"
+  if [ "$3" = reset ]; then
+    prepare=(--prepare "cp $work/$2.txt $work/$2/db.txt")
+    shift
+  fi
   shift 2
-  hyperfine --shell=none --warmup 20 --runs "${runs:-300}" --export-json "build/$name.json" \
+  hyperfine --shell=none --warmup 20 --runs "$runs" ${prepare[@]+"${prepare[@]}"} --export-json "build/$name.json" \
     --command-name "original $name" "$original $*" \
     --command-name "blood $name" "$PWD/build/zoxide $*"
 }
@@ -34,11 +46,13 @@ runs=${1:-300}
 compare init 100 init zsh
 for size in 100 10000; do
   compare "query-$size" "$size" query --all code
+  compare "query-save-$size" "$size" reset query --all code
   compare "list-$size" "$size" query --all --list
+  compare "interactive-$size" "$size" query --all --interactive
   compare "add-$size" "$size" add /usr/local
 done
 
-python3 - build/{init,{query,list,add}-{100,10000}}.json <<'PY'
+python3 - build/{init,{query,query-save,list,interactive,add}-{100,10000}}.json <<'PY'
 import json, os, sys
 print("| Command | original | Blood | original CPU | Blood CPU |\n|---|---|---|---|---|")
 for path in sys.argv[1:]:
