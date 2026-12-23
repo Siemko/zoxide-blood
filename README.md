@@ -22,7 +22,7 @@ shell. Completions are in `contrib/completions` and manual pages in `man`, both 
 ## Use the library
 
 ```sh
-blood pkg add github:Siemko/zoxide-blood@v0.11.0 --name zoxide --path zoxide --caps .Env,.Process,.Random --allow-ffi
+blood pkg add github:Siemko/zoxide-blood@v0.11.0-2 --name zoxide --path zoxide --caps .Env,.Process,.Random --allow-ffi
 ```
 
 ```blood
@@ -90,16 +90,24 @@ Medians of 300 runs on an Apple M5 Pro, with 100 and 10,000 directories in the d
 
 | Command | original | Blood | original CPU | Blood CPU |
 |---|---|---|---|---|
-| init | 1.36 ms | 1.35 ms | 1.02 ms | 0.98 ms |
-| query-100 | 8.87 ms | 8.02 ms | 4.20 ms | 3.69 ms |
-| query-10000 | 8.97 ms | 8.94 ms | 4.64 ms | 4.64 ms |
-| list-100 | 8.87 ms | 8.81 ms | 4.23 ms | 4.02 ms |
-| list-10000 | 13.02 ms | 9.04 ms | 9.04 ms | 5.12 ms |
-| add-100 | 8.88 ms | 8.83 ms | 4.16 ms | 4.10 ms |
-| add-10000 | 8.51 ms | 8.87 ms | 4.25 ms | 4.53 ms |
+| init | 1.28 ms | 1.25 ms | 0.97 ms | 0.94 ms |
+| query-100 | 8.79 ms | 1.32 ms | 4.11 ms | 0.99 ms |
+| query-10000 | 8.98 ms | 1.50 ms | 4.51 ms | 1.17 ms |
+| query-save-100 | 5.15 ms | 1.90 ms | 1.27 ms | 1.21 ms |
+| query-save-10000 | 6.37 ms | 2.47 ms | 2.80 ms | 1.72 ms |
+| list-100 | 8.01 ms | 1.32 ms | 3.75 ms | 1.00 ms |
+| list-10000 | 12.86 ms | 1.72 ms | 8.60 ms | 1.39 ms |
+| interactive-100 | 9.00 ms | 5.10 ms | 4.28 ms | 3.85 ms |
+| interactive-10000 | 36.96 ms | 5.73 ms | 59.10 ms | 4.65 ms |
+| add-100 | 8.12 ms | 4.06 ms | 3.94 ms | 2.66 ms |
+| add-10000 | 8.94 ms | 4.11 ms | 4.42 ms | 2.76 ms |
 
-There is little between them. Most of the time goes into starting the process and waiting for the disk, as zoxide
-saves its database after every query. Listing 10,000 directories is faster because the port writes them all at once.
+`query-save` starts from a database that is out of order, so the query has something to save, as often happens after
+a `cd`. `interactive` includes starting a small shell script that stands in for fzf and reads the whole list.
+
+The port skips the save when nothing changed and otherwise waits less for the disk (see [What differs](#what-differs)),
+copies unchanged lines as they are, and hands fzf the list in chunks. What remains is mostly macOS starting a process:
+an empty C program takes about 0.9 ms, which is why `init` is no faster than the original.
 
 ## License
 
